@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "case_id": {},
+    "status": {
+      "enum": [
+        "complete",
+        "partial"
+      ]
+    },
+    "summary": {
+      "type": "object"
+    },
+    "sources": {
+      "type": "array"
+    },
+    "experiment_plan": {
+      "type": "object"
+    },
+    "basis_and_risks": {
+      "type": "array"
+    },
+    "confirmation_items": {
+      "type": "array"
+    },
+    "result_trends": {
+      "type": "array"
+    },
+    "anomalies": {
+      "type": "array"
+    },
+    "causal_hypotheses": {
+      "type": "array"
+    },
+    "verification_steps": {
+      "type": "array"
+    },
+    "followup_experiments": {
+      "type": "array"
+    },
+    "uncertainty": {
+      "type": "array"
+    },
+    "change_records": {
+      "type": "array"
+    }
+  },
+  "required": [
+    "case_id",
+    "status",
+    "summary",
+    "sources",
+    "experiment_plan",
+    "basis_and_risks",
+    "confirmation_items",
+    "result_trends",
+    "anomalies",
+    "causal_hypotheses",
+    "verification_steps",
+    "followup_experiments",
+    "uncertainty",
+    "change_records"
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "elements": {
+    "hypotheses": "hypothes|variable|假设|变量",
+    "controls": "control|baseline|对照|空白",
+    "equipment": "equipment|instrument|channel|device|设备|通道|材料",
+    "time_cost": "time|cost|budget|时间|成本",
+    "param_bounds": "range|bounds|limit|量程|范围|上限",
+    "risks": "risk|alarm|fault|安全|风险|异常"
+  },
+  "missing": [
+    "",
+    "NA",
+    "NULL",
+    "N/A",
+    "NaN",
+    "ND",
+    "-999"
+  ],
+  "ordinal": [
+    "Low",
+    "Mid",
+    "High",
+    "Stage I",
+    "Stage II",
+    "Stage III"
+  ],
+  "units": {
+    "signal": {
+      "AU": 1,
+      "mAU": 0.001
+    },
+    "voltage": {
+      "V": 1,
+      "mV": 0.001
+    },
+    "time": {
+      "s": 1,
+      "min": 60,
+      "h": 3600
+    },
+    "temperature": {
+      "K": 1,
+      "°C": 1,
+      "C": 1
+    },
+    "length": {
+      "m": 1,
+      "mm": 0.001,
+      "cm": 0.01
+    },
+    "force": {
+      "N": 1,
+      "kN": 1000
+    },
+    "ratio": {
+      "%": 0.01,
+      "1": 1
+    }
+  },
+  "offset": {
+    "°C": 273.15,
+    "C": 273.15
+  },
+  "thresholds": {
+    "mod_z": 3.5,
+    "iqr": 1.5,
+    "control_z": 3,
+    "min_n": 4,
+    "min_delta": 0,
+    "plateau_n": 4,
+    "slope": 0.01,
+    "cv": 0.025,
+    "drift": 0.03,
+    "bic": 2
+  },
+  "palette": [
+    "#003459",
+    "#E69F00"
+  ],
+  "vague": "检查数据质量|核实结果|check data quality|verify results",
+  "counter_required": true
+}

@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "target_assets": {
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "trace_cohorts": {
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "dimension_cols": {
+      "type": "object"
+    },
+    "metric_cols": {
+      "type": "array"
+    },
+    "controls": {
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "cleaning_rules": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "trend_windows": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "window",
+          "control_ref",
+          "fitting_method"
+        ]
+      }
+    },
+    "anomaly_thresholds": {},
+    "element_bindings": {
+      "type": "object"
+    },
+    "chart_specs": {
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "unit_rules": {
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "table_options": {},
+    "baseline_by": {
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "series_by": {
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "metric_bounds": {}
+  },
+  "required": [
+    "dimension_cols",
+    "metric_cols",
+    "controls",
+    "trend_windows",
+    "element_bindings"
+  ],
+  "additionalProperties": false
+}

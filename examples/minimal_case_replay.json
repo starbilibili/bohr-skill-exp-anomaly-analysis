@@ -1,0 +1,235 @@
+{
+  "analysis_plan": {
+    "target_assets": [
+      "T02"
+    ],
+    "trace_cohorts": [],
+    "dimension_cols": {
+      "batch": "batch",
+      "sample": "sample",
+      "channel": "channel",
+      "well": "well",
+      "timepoint": "minute",
+      "control_replicate": "replicate",
+      "group": "role"
+    },
+    "metric_cols": [
+      "signal"
+    ],
+    "unit_rules": [
+      {
+        "column": "signal",
+        "unit_col": "unit",
+        "to": "mAU"
+      }
+    ],
+    "controls": [
+      {
+        "group": "positive"
+      },
+      {
+        "group": "blank"
+      },
+      {
+        "group": "negative"
+      }
+    ],
+    "cleaning_rules": {},
+    "trend_windows": [
+      {
+        "window": [
+          0,
+          120
+        ],
+        "control_ref": "mean of concurrent controls",
+        "fitting_method": "hinge"
+      }
+    ],
+    "anomaly_thresholds": {},
+    "element_bindings": {
+      "controls": "A001:p1:l1",
+      "equipment": "A001:p1:l1",
+      "hypotheses": "A001:p1:l1",
+      "param_bounds": "A001:p1:l1",
+      "risks": "A001:p1:l1",
+      "time_cost": "A001:p1:l1"
+    },
+    "chart_specs": [
+      "trend",
+      "control"
+    ]
+  },
+  "causal_and_followup_plan": {
+    "causal_hypotheses": [
+      {
+        "id": "H1",
+        "hypothesis": "局部光学漂移可能影响 CH03，先回查增益与警告时间",
+        "dimensions": {
+          "channel": "CH03",
+          "batch": "Batch_B"
+        },
+        "target_anomaly_ids": [
+          "X00350",
+          "X00351",
+          "X00446",
+          "X00447"
+        ],
+        "supporting_evidence": [
+          {
+            "anchor": "A004:p1:l1",
+            "quote": "optical drift warning"
+          },
+          {
+            "point_id": "P00350"
+          }
+        ],
+        "excluding_or_counter_evidence": [
+          {
+            "point_id": "P00292"
+          },
+          {
+            "point_id": "P00305"
+          },
+          {
+            "gap": "缺独立校准记录，不能排除孔位效应"
+          }
+        ]
+      },
+      {
+        "id": "H2",
+        "hypothesis": "整批试剂失效的解释受同批正常对照削弱",
+        "scope": "batch",
+        "target_anomaly_ids": [
+          "X00350",
+          "X00351",
+          "X00446",
+          "X00447"
+        ],
+        "supporting_evidence": [
+          {
+            "point_id": "P00351"
+          }
+        ],
+        "excluding_or_counter_evidence": [
+          {
+            "point_id": "P00292"
+          },
+          {
+            "point_id": "P00305"
+          }
+        ]
+      }
+    ],
+    "verification_steps": [
+      {
+        "cause_id": "H1",
+        "target_asset_id": "A004",
+        "target_location": "A004:p1:l1 channel, time",
+        "execution_instruction": "将 CH03 告警时间与 C03 和 D03 首个异常时间对齐",
+        "expected_pass_criteria": "时间差绝对值 ≤ 1 min（建议复核线）",
+        "decision_if_pass": "送仪器管理员复核校准",
+        "decision_if_fail": "重新核对时钟偏差"
+      },
+      {
+        "cause_id": "H2",
+        "target_asset_id": "A006",
+        "target_location": "s01 signal, Batch_B B02 minute=45",
+        "execution_instruction": "比较同批各通道阳性对照与匹配组中位数",
+        "expected_pass_criteria": "|modified Z| ≤ 3.5 且 MAD 非零",
+        "decision_if_pass": "降低全批解释优先级",
+        "decision_if_fail": "冻结批次结论并复核批号"
+      }
+    ],
+    "followup_experiments": [
+      {
+        "cause_id": "H1",
+        "evidence_gap": "缺校准复读",
+        "controls_added": [
+          "同一参考板跨通道盲读"
+        ],
+        "time_cost_impact": {
+          "time": "预计增加一次复核时段，待排期",
+          "cost": "新增对照耗材，待报价"
+        },
+        "parameter_safety_bounds": {
+          "minutes": [
+            0,
+            120
+          ]
+        },
+        "human_confirmation_items": {
+          "safety": "待安全审批",
+          "equipment": "待校准",
+          "ethics": "待确认适用性",
+          "expert": "待专家审核"
+        }
+      },
+      {
+        "cause_id": "H2",
+        "evidence_gap": "批号与孔位未解耦",
+        "controls_added": [
+          "交换孔位并独立核对试剂批号"
+        ],
+        "time_cost_impact": {
+          "time": "预计增加一次复核时段，待排期",
+          "cost": "新增对照耗材，待报价"
+        },
+        "parameter_safety_bounds": {
+          "minutes": [
+            0,
+            120
+          ]
+        },
+        "human_confirmation_items": {
+          "safety": "待安全审批",
+          "equipment": "待校准",
+          "ethics": "待确认适用性",
+          "expert": "待专家审核"
+        }
+      }
+    ]
+  },
+  "review_overlay": {
+    "changes": [
+      {
+        "anchor": "A005:p1:l4+",
+        "quote": "optical readout requires matched controls",
+        "field": "verification_steps",
+        "index": 1,
+        "replacement": {
+          "cause_id": "H2",
+          "target_asset_id": "A006",
+          "target_location": "s01 signal, Batch_B B02 minute=45",
+          "execution_instruction": "盲核同批 B02 阳性对照相对匹配组的偏离并记录孔位",
+          "expected_pass_criteria": "|modified Z| ≤ 3.5 且 MAD 非零",
+          "decision_if_pass": "降低全批解释优先级",
+          "decision_if_fail": "冻结批次结论并复核批号"
+        }
+      }
+    ]
+  },
+  "reconcile_payload": {
+    "claims": [
+      {
+        "id": "C01",
+        "text": "样本先升后趋稳，Batch_B 的 CH03 局部偏高，与光学告警时间重合。优先核对通道校准。",
+        "evidence": [
+          {
+            "anchor": "A004:p1:l1",
+            "quote": "optical drift warning"
+          }
+        ]
+      }
+    ],
+    "uncertainty": [
+      "缺独立校准记录，批次和孔位仍可能混杂。"
+    ],
+    "ambiguities_retained": [
+      "A001 \"note\": \"unit ambiguity in auxiliary trace\"",
+      "T01 unit_ambiguity [\"AU\",\"unknown\"]",
+      "T02 unit_ambiguity [\"AU\",\"mAU\"]"
+    ],
+    "contract_values": {}
+  },
+  "draft": "[C01] 转折横坐标 {{result_trends.2.inflection_points.0.x}} min。保留 {{summary.kept}} 行。"
+}

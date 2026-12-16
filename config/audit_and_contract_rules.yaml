@@ -1,0 +1,37 @@
+{
+  "strip": [
+    "(?m)^\\s*\\d+\\.\\s+",
+    "(?<!\\d)(?:19|20)\\d\\d(?:[-/年]\\d{1,2}[-/月]\\d{1,2}日?)?(?!\\d|\\s*(?:行|条|个|rows|curves|anomalies))",
+    "\\d+(?:\\.\\d+)?\\s*(?:%|％|mm|dpi|pt)",
+    "(?:doi:|10\\.\\d{4,}/|arXiv:)\\S+|(?:HTTP|Section|Fig\\.?|Table|Step|Gate|Sheet|Split|UTF-?|图|表)\\s*\\d+|#[a-f\\d]{6}",
+    "(?<![A-Za-z0-9])[A-Za-z_]+-?\\d+[A-Za-z0-9_.-]*",
+    "(?:p|HR|α|threshold|阈值)\\s*[=<>≤≥]\\s*\\d+(?:\\.\\d+)?"
+  ],
+  "overclaim": "proves?\\b.{0,80}(?:caus|failure)|caused (?:the )?failure|proven cause|definitely|no approval required|已获批准|无需.{0,6}(?:确认|审批)|已证实|证明.{0,20}(?:导致|因果)|必然导致|唯一原因|确定.{0,15}导致|完全排除|肯定是",
+  "negation": "\\b(?:not|cannot|never|doesn.t|no evidence|without|cannot establish)\\b|不能|不可|尚未|无法|并非|不代表|不构成|不意味着|禁止|不得|不应|并不|未能|没有证据|\\b(?:nor|neither|unable|whether|potential|may|might|remain|remains|unclear|unverified)\\b|并未|未完全|未证明|尚不能|可能|仍待",
+  "skip_keys": [
+    "raw_input",
+    "quote",
+    "sources",
+    "advisory_issues",
+    "text_spec",
+    "change_records",
+    "metadata",
+    "original_topic",
+    "records"
+  ],
+  "advisory": [
+    "partial_glyph_loss",
+    "text_spec"
+  ],
+  "blocking": [
+    "empty_after_filter",
+    "unreadable"
+  ],
+  "global_counts": [
+    "kept",
+    "input_rows",
+    "curves",
+    "anomalies"
+  ]
+}

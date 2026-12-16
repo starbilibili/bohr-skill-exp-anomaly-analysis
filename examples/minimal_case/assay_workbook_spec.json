@@ -1,0 +1,24 @@
+{
+  "hypotheses": "time predicts signal until plateau",
+  "controls": [
+    "positive",
+    "blank",
+    "negative"
+  ],
+  "equipment": "optical channel reader",
+  "time_cost": "one review cycle subject to budget",
+  "parameter_ranges": {
+    "minutes": [
+      0,
+      120
+    ]
+  },
+  "risks": "drift; safety review required",
+  "buffer": "Na",
+  "ordinal": [
+    "Stage I",
+    "Stage II",
+    "Stage III"
+  ],
+  "note": "unit ambiguity in auxiliary trace"
+}

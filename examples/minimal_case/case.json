@@ -1,0 +1,112 @@
+{
+  "case_id": "synthetic-kinetics",
+  "resources": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    }
+  ],
+  "output_contract": {
+    "result_json": "result.json",
+    "$defs": {
+      "result": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "case_id": {},
+          "status": {
+            "enum": [
+              "complete",
+              "partial"
+            ]
+          },
+          "summary": {
+            "type": "string",
+            "minLength": null
+          },
+          "sources": {
+            "type": "array"
+          },
+          "experiment_plan": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "elements": {},
+              "parameters": {},
+              "steps": {},
+              "controls": {}
+            }
+          },
+          "basis_and_risks": {
+            "type": "array"
+          },
+          "confirmation_items": {
+            "type": "array"
+          },
+          "result_trends": {
+            "type": "array"
+          },
+          "anomalies": {
+            "type": "array"
+          },
+          "causal_hypotheses": {
+            "type": "array"
+          },
+          "verification_steps": {
+            "type": "array"
+          },
+          "followup_experiments": {
+            "type": "array"
+          },
+          "uncertainty": {
+            "type": "array"
+          },
+          "change_records": {
+            "type": "array"
+          },
+          "claims": {},
+          "element_refs": {},
+          "ambiguities_retained": {},
+          "baseline_noise_assessment": {},
+          "resolved_conflicts": {}
+        },
+        "required": [
+          "case_id",
+          "status",
+          "summary",
+          "sources",
+          "experiment_plan",
+          "basis_and_risks",
+          "confirmation_items",
+          "result_trends",
+          "anomalies",
+          "causal_hypotheses",
+          "verification_steps",
+          "followup_experiments",
+          "uncertainty",
+          "change_records",
+          "claims",
+          "element_refs",
+          "ambiguities_retained",
+          "baseline_noise_assessment",
+          "resolved_conflicts"
+        ]
+      }
+    },
+    "result_schema": {
+      "$ref": "#/$defs/result",
+      "allOf": [
+        {
+          "required": [
+            "status"
+          ]
+        }
+      ]
+    }
+  }
+}
