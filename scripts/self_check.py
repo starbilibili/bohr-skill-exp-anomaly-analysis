@@ -187,7 +187,7 @@ def package(root, tmp, strict=False):
             size <= 500000
             and "\0" not in text
             and (
-                p.suffix in ".md .txt .json .jsonl .yaml .csv .py".split()
+                p.suffix in ".md .txt .json .yaml .csv .py".split()
                 or p.name == "LICENSE"
             ),
             "file " + p.name,

@@ -1,0 +1,4 @@
+{
+  "1": {"cycle": "Cycle 2", "channel": "CH03", "batch": "Batch_B", "alarm": "optical drift warning", "time": "00:45"},
+  "2": {"event": "parameter limit review", "time": "01:00"}
+}
