@@ -1,12 +1,32 @@
 """Distribution tails, rank tests and effect estimates. All inference is deterministic."""
 
 from math import exp, log, log1p, sqrt, lgamma, erfc, atanh, tanh, asin, pi, comb, fsum, isfinite
-from statistics import mean, median, variance, NormalDist
+from statistics import median, NormalDist, StatisticsError
 from itertools import combinations
 from collections import Counter
 import random
 
 normal_ppf = NormalDist().inv_cdf
+
+
+def mean(x):
+    data = list(x)
+    if not data:
+        raise StatisticsError("mean requires at least one data point")
+    return fsum(data) / len(data)
+
+
+def variance(x):
+    data = list(x)
+    n = len(data)
+    if n < 2:
+        raise StatisticsError("variance requires at least two data points")
+    m = fsum(data) / n
+    return fsum((v - m) ** 2 for v in data) / (n - 1)
+
+
+def stdev(x):
+    return sqrt(variance(x))
 
 
 def sf(z):
@@ -299,13 +319,17 @@ def ttest(x, y=None, pooled=False, alt="two_sided"):
 
 def boot(groups, fn, seed=1, paired=False, b=250):
     rng = random.Random(seed)
+    total_n = sum(map(len, groups))
+    cap = 200 if total_n > 800 and not paired else None
+    if total_n > 300:
+        b = max(15, min(b, 10000 // total_n))
     vals = []
     for _ in range(b):
         if paired:
             idx = rng.choices(range(len(groups[0])), k=len(groups[0]))
             sample = [[x[i] for i in idx] for x in groups]
         else:
-            sample = [rng.choices(x, k=len(x)) for x in groups]
+            sample = [rng.choices(x, k=min(len(x), cap) if cap else len(x)) for x in groups]
         try:
             vals.append(fn(sample))
         except (ZeroDivisionError, ValueError):
@@ -381,14 +405,14 @@ def ranktest(x, y=None, seed=1, alt="two_sided"):
             return median([(a + b) / 2 for i, a in enumerate(g[0]) for b in g[0][i:]])
         return median([a - b for a in g[0] for b in g[1]])
 
-    if total > 50000:
+    if total > 2000:
 
         def hl(g):
             rng = random.Random(seed)
             return median(
                 [
                     (a + b) / 2 if signed else a - b
-                    for a, b in zip(rng.choices(g[0], k=8000), rng.choices(g[-1], k=8000))
+                    for a, b in zip(rng.choices(g[0], k=400), rng.choices(g[-1], k=400))
                 ]
             )
 
@@ -406,7 +430,7 @@ def ranktest(x, y=None, seed=1, alt="two_sided"):
         cliffs_delta=None if signed else r,
         hodges_lehmann_median_diff=hl(groups),
         hl_ci=boot(groups, hl, seed, b=150),
-        hl_sampled=total > 50000,
+        hl_sampled=total > 2000,
     )
 
 
@@ -470,7 +494,7 @@ def kruskal(g, seed=1, repeated=False):
 
 
 import math
-from decimal import Decimal as D, getcontext
+from decimal import Decimal as D, getcontext, localcontext
 
 getcontext().prec = 28
 
@@ -518,7 +542,6 @@ def dot(a, b):
     return sum(x * y for x, y in zip(a, b))
 
 
-from statistics import stdev
 from functools import lru_cache
 
 critical = lru_cache(None)(lambda df: t_ppf(0.975, df))
@@ -675,9 +698,138 @@ def variance_parts(groups):
     within = sum(sum((v - u) ** 2 for v in g) for g in groups for u in [mean(g)]) / (n - k)
     size = (n - sum(len(g) ** 2 for g in groups) / n) / (k - 1)
     denom = between + (size - 1) * within
-    return dict(
+    out = dict(
         levels=k,
         icc=(between - within) / denom if denom else None,
         ms_between=between,
         ms_within=within,
     )
+    f_stat = between / within if within else None
+    out["f_stat"] = f_stat
+    out["df_between"] = k - 1
+    out["df_within"] = n - k
+    out["p_value"] = f_sf(f_stat, k - 1, n - k) if f_stat is not None else None
+    if all(len(g) >= 2 for g in groups):
+        out["levene"] = levene(groups)
+    if out["p_value"] is not None and out["p_value"] < 0.05 and 2 <= k <= 12:
+        try:
+            out["kruskal_p"] = kruskal(groups)["p_raw"]
+        except (ValueError, ZeroDivisionError):
+            pass
+    return out
+
+
+def median_dec(dvals):
+    zs = sorted(dvals)
+    n = len(zs)
+    mid = n // 2
+    if n % 2:
+        return zs[mid]
+    with localcontext() as ctx:
+        ctx.prec = max(getcontext().prec, 36)
+        return (zs[mid - 1] + zs[mid]) / 2
+
+
+def pct_dec(dvals, q):
+    zs = sorted(dvals)
+    i = (len(zs) - 1) * q
+    k = int(i)
+    frac = D(str(i - k))
+    with localcontext() as ctx:
+        ctx.prec = max(getcontext().prec, 36)
+        return zs[k] + frac * (zs[min(k + 1, len(zs) - 1)] - zs[k])
+
+
+def spread_dec(dvals):
+    if not dvals:
+        return dict(n=0)
+    with localcontext() as ctx:
+        ctx.prec = max(getcontext().prec, 36)
+        med = median_dec(dvals)
+        q1 = pct_dec(dvals, 0.25)
+        q3 = pct_dec(dvals, 0.75)
+        mad = median_dec([abs(x - med) for x in dvals])
+        mu = sum(dvals) / D(len(dvals))
+        sd = (
+            (sum((x - mu) ** 2 for x in dvals) / D(len(dvals) - 1)).sqrt()
+            if len(dvals) > 1
+            else D(0)
+        )
+    return dict(
+        n=len(dvals),
+        median_dec=med,
+        q1_dec=q1,
+        q3_dec=q3,
+        mad_dec=mad,
+        median=float(med),
+        mean=float(mu),
+        sd=float(sd),
+        mad=float(mad),
+        q1=float(q1),
+        q3=float(q3),
+        minimum=float(min(dvals)),
+        maximum=float(max(dvals)),
+    )
+
+
+def trend_dec(x, y_dec, cfg):
+    y0 = min(y_dec)
+    with localcontext() as ctx:
+        ctx.prec = max(getcontext().prec, 36)
+        shifted = [float(v - y0) for v in y_dec]
+        start_dec = y_dec[0]
+        end_dec = y_dec[-1]
+        peak_dec = max(y_dec)
+        r = trend(x, shifted, cfg)
+        r["start"] = float(start_dec)
+        r["end"] = float(end_dec)
+        r["peak"] = float(peak_dec)
+        r["net_change"] = float(end_dec - start_dec)
+        if r.get("intercept") is not None:
+            r["intercept"] = float(y0 + D(str(r["intercept"])))
+        for interval in r.get("plateau_intervals", []):
+            interval["_mean_shifted"] = interval["mean"]
+            interval["_median_shifted"] = interval["median"]
+            interval["mean"] = float(y0 + D(str(interval["mean"])))
+            interval["median"] = float(y0 + D(str(interval["median"])))
+        r["points"] = [[xx, float(y0 + D(str(yy)))] for xx, yy in r["points"]]
+    return r
+
+
+def detect_modes(vals, min_n=4):
+    xs = sorted(vals)
+    n = len(xs)
+    if n < 2 * min_n:
+        return None
+    gaps = [xs[i + 1] - xs[i] for i in range(n - 1)]
+    pos = [g for g in gaps if g > 0]
+    if not pos:
+        return None
+    step = median(pos)
+    cut = 3 * step + 1e-12
+    clusters = []
+    cur = [xs[0]]
+    for i in range(n - 1):
+        if gaps[i] > cut:
+            clusters.append(cur)
+            cur = [xs[i + 1]]
+        else:
+            cur.append(xs[i + 1])
+    clusters.append(cur)
+    dense = [c for c in clusters if len(c) >= min_n]
+    if len(dense) < 2:
+        return None
+    for a, b in zip(dense, dense[1:]):
+        gap = b[0] - a[-1]
+        iqr1 = pct(a, 0.75) - pct(a, 0.25)
+        iqr2 = pct(b, 0.75) - pct(b, 0.25)
+        mad1 = median([abs(v - median(a)) for v in a])
+        mad2 = median([abs(v - median(b)) for v in b])
+        if gap <= max(4 * (iqr1 + iqr2 + 1e-12), 5 * (mad1 + mad2 + 1e-12)):
+            return None
+        v1 = variance(a) if len(a) > 1 else 0.0
+        v2 = variance(b) if len(b) > 1 else 0.0
+        ashman = abs(mean(a) - mean(b)) / sqrt((v1 + v2) / 2 + 1e-24)
+        if ashman < 3.0:
+            return None
+    return dense

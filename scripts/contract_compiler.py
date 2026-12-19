@@ -1,9 +1,37 @@
 from exp_reconciler import *
 
+RESULT_TRIGGER_BYTES = 72000
+RESULT_TARGET_BYTES = 60000
+RESULT_HARD_BYTES = 72000
+INDEX_MAX_FILES = 200
+INDEX_MAX_BYTES = 20 * 1024 * 1024
+
+_CORE_KEEP_KEYS = {
+    "case_id",
+    "status",
+    "summary",
+    "conservation_summary",
+    "anomalies",
+    "causal_hypotheses",
+    "verification_steps",
+    "followup_experiments",
+    "uncertainty",
+    "change_records",
+    "claims",
+    "sources",
+    "experiment_plan",
+    "confirmation_items",
+    "basis_and_risks",
+    "result_trends",
+    "baseline_noise_assessment",
+    "element_refs",
+    "ambiguities_retained",
+    "resolved_conflicts",
+}
+
 REPORT = "exp_analysis_report.md"
 BRIEF = "final_reply_brief.md"
 TRACE = "tool_trace.json"
-
 
 BRIEF_TOKEN = re.compile(r"[^\x00-\x7f]|[a-zA-Z0-9]{1,4}|[^\s\w]|\n")
 # Keep complete numbers (including exponents) and English words at the cutoff.
@@ -14,8 +42,42 @@ def brief_fits(text):
     return bool(text.strip()) and len(text) <= 2500 and len(BRIEF_TOKEN.findall(text)) <= 400
 
 
+def _fmt_inline(v):
+    if isinstance(v, dict):
+        return ", ".join(f"{k}={_fmt_inline(val)}" for k, val in sorted(v.items()))
+    if isinstance(v, list):
+        return ", ".join(_fmt_inline(x) for x in v)
+    return str(v)
+
+
+def ev_anchors(ev):
+    out = []
+    if ev.get("anchor"):
+        out.append(ev["anchor"])
+    if ev.get("source_anchor") and ev.get("source_anchor") not in out:
+        out.append(ev["source_anchor"])
+    for a in as_list(ev.get("anchors")):
+        if a and a not in out:
+            out.append(a)
+    for a in as_dict(ev.get("anchor_quotes")):
+        if a and a not in out:
+            out.append(a)
+    return out
+
+
+def ev_quotes_text(ev):
+    if ev.get("quote"):
+        return str(ev["quote"]).replace("\n", " ")
+    if ev.get("quotes"):
+        return " || ".join(str(x).replace("\n", " ") for x in as_list(ev.get("quotes")))
+    if ev.get("anchor_quotes"):
+        return " || ".join(f"{a}: {str(q).replace(chr(10), chr(32))}" for a, q in as_dict(ev.get("anchor_quotes")).items())
+    return ""
+
+
 def make_brief(data):
-    prefix = template_backfill("保留 {{summary.kept}} 行，筛查出 {{summary.anomalies}} 个异常点。", data)
+    head = (str(data["status"]) + " · ") if data.get("status") else ""
+    prefix = head + template_backfill("保留 {{summary.kept}} 行，筛查出 {{summary.anomalies}} 个异常点。", data)
     suffix = " 相关不代表因果。详见 exp_analysis_report.md 和复核矩阵。"
     body = template_backfill(data["claims"][0]["text"], data)
     if not brief_fits(prefix + body + suffix):
@@ -31,7 +93,7 @@ def make_brief(data):
             end = unit.end()
             if unit[0].isspace() or unit[0] in "。！？；，、：.!?;,:)]）】":
                 boundary = end
-        body = body[:boundary or end].rstrip() + "…"
+        body = body[: boundary or end].rstrip() + "…"
     return prefix + body + suffix
 
 
@@ -40,34 +102,557 @@ def template_backfill(text, obj):
         v = obj
         for k in m[1].split("."):
             v = v[int(k)] if isinstance(v, list) else v[k]
-        return v if isinstance(v, str) else dump(v)
+        return v if isinstance(v, str) else _fmt_inline(v)
 
     return re.sub(r"\{\{([\w.]+)\}\}", token, text)
 
 
-def project(data, schema):
-    result = with_status(data, schema, True)
+def project(data, schema, complete=True):
+    result = with_status(data, schema, complete)
     for s in property_specs(schema, "summary"):
-        if validate_against_contract(
-            result["summary"], s, root_schema=schema
-        ) and not validate_against_contract(dump(result["summary"]), s, root_schema=schema):
-            result["summary"] = dump(result["summary"])
-            break
+        if isinstance(result.get("summary"), dict):
+            summary_str = canon_dump(result["summary"])
+            if validate_against_contract(
+                result["summary"], s, root_schema=schema
+            ) and not validate_against_contract(summary_str, s, root_schema=schema):
+                result["summary"] = summary_str
+                break
     return prune_closed(result, schema, schema)
 
 
-def compile_case(w, inv, f, h, m, case, draft, append, projection):
+def _fmt_ev_item(ev):
+    if not isinstance(ev, dict):
+        return str(ev)
+    if "gap" in ev:
+        return "缺口: " + str(ev["gap"])
+    if "point_id" in ev:
+        dims = _fmt_inline(ev.get("dimensions", {}))
+        return f"点 {ev['point_id']} (value={ev.get('value', '—')}, dev={ev.get('deviation', '—')}, {dims})"
+    anchors = ", ".join(ev_anchors(ev)) or "—"
+    q = ev_quotes_text(ev)
+    return f"[{anchors}] {q}"
+
+
+def _json_utf8_bytes(obj):
+    return len((canon_dump(obj) + "\n").encode("utf-8"))
+
+
+def _num_or_none(v):
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v) if math.isfinite(v) else None
+    try:
+        fv = float(v)
+        return fv if math.isfinite(fv) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _top_required_keys(schema):
+    req = set()
+    seen = set()
+
+    def walk(node):
+        s = deref(node, schema)
+        if not isinstance(s, dict):
+            return
+        nid = id(s)
+        if nid in seen:
+            return
+        seen.add(nid)
+        for k in as_list(s.get("required")):
+            if isinstance(k, str):
+                req.add(k)
+        for reqs in as_dict(s.get("dependentRequired")).values():
+            for k in as_list(reqs):
+                if isinstance(k, str):
+                    req.add(k)
+        for branch_key in ("allOf", "anyOf", "oneOf"):
+            for sub in as_list(s.get(branch_key)):
+                walk(sub)
+        for branch_key in ("if", "then", "else"):
+            if branch_key in s:
+                walk(s[branch_key])
+        for sub in as_dict(s.get("dependentSchemas")).values():
+            walk(sub)
+
+    walk(schema)
+    return req
+
+
+def _compact_str_list(items, max_per_group=2, max_items=24):
+    groups = {}
+    order = []
+    for idx, item in enumerate(items):
+        if isinstance(item, str):
+            norm = re.sub(r"\[[^\]]+\]", "[*]", item)
+            norm = re.sub(r"\b(?:Batch|CH|S|T)\w*\d+\b", "*", norm)
+            key = ("str", norm)
+        else:
+            key = ("obj", idx)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(item)
+
+    out = []
+    for key in order:
+        grp = groups[key]
+        if key[0] == "obj" or len(grp) <= 3:
+            out.extend(grp)
+        else:
+            out.extend(grp[:max_per_group])
+            out.append(
+                f"{key[1]} (x{len(grp)}; full list offloaded to _index/result_full.json)"
+            )
+    if len(out) > max_items:
+        head = out[: max(1, max_items - 1)]
+        head.append(f"... ({len(out) - len(head)} more entries offloaded to _index/result_full.json)")
+        return head
+    return out
+
+
+def _compact_bna_item(x):
+    if not isinstance(x, dict):
+        return x
+    out = {}
+    for k in (
+        "point_id",
+        "table_id",
+        "row",
+        "x",
+        "value",
+        "baseline",
+        "deviation",
+        "control",
+        "dimensions",
+        "status",
+    ):
+        if k in x:
+            out[k] = x[k]
+    for k in ("modified_z", "control_z"):
+        if x.get(k) is not None:
+            out[k] = x[k]
+    if x.get("out_of_range"):
+        out["out_of_range"] = True
+    return out
+
+
+def _compact_trend_item(t):
+    if not isinstance(t, dict):
+        return t
+    out = {}
+    for k in (
+        "table_id",
+        "metric",
+        "unit",
+        "series",
+        "window",
+        "n",
+        "slope",
+        "intercept",
+        "r2",
+        "rmse",
+        "start",
+        "end",
+        "peak",
+        "saturated",
+        "inflection_points",
+        "plateau_intervals",
+    ):
+        if k in t:
+            out[k] = t[k]
+    for k in ("control_ref", "control_value", "control_delta", "control_percent", "timestamp_anomalies"):
+        if t.get(k) not in (None, []):
+            out[k] = t[k]
+    return out
+
+
+def _compact_anom_item(a):
+    if not isinstance(a, dict):
+        return a
+    out = {}
+    for k in (
+        "anomaly_id",
+        "point_id",
+        "table_id",
+        "row",
+        "x",
+        "value",
+        "baseline",
+        "deviation",
+        "control",
+        "dimensions",
+        "metric",
+        "unit",
+        "status",
+    ):
+        if k in a:
+            out[k] = a[k]
+    for k in ("modified_z", "control_z", "out_of_range"):
+        if a.get(k) not in (None, False):
+            out[k] = a[k]
+    return out
+
+
+def _build_bna_cohort_summary(orig_bna, max_cohorts=36, max_samples=16):
+    def group_rows(use_channel):
+        buckets = {}
+        order = []
+        for x in orig_bna:
+            if not isinstance(x, dict):
+                continue
+            dims = as_dict(x.get("dimensions"))
+            key = (
+                x.get("table_id"),
+                x.get("metric"),
+                dims.get("channel") if use_channel else None,
+                dims.get("group") if use_channel else None,
+                x.get("status"),
+                bool(x.get("control")),
+            )
+            if key not in buckets:
+                buckets[key] = []
+                order.append(key)
+            buckets[key].append(x)
+        return buckets, order
+
+    buckets, order = group_rows(True)
+    if len(order) > max_cohorts:
+        buckets, order = group_rows(False)
+
+    summaries = []
+    for key in order[:max_cohorts]:
+        rows = buckets[key]
+        tid, metric, ch, grp, status, ctrl = key
+        vals = []
+        devs = []
+        batches = set()
+        pids = []
+        for r in rows:
+            fv = _num_or_none(r.get("value"))
+            if fv is not None:
+                vals.append(fv)
+            fd = _num_or_none(r.get("deviation"))
+            if fd is not None:
+                devs.append(abs(fd))
+            b = as_dict(r.get("dimensions")).get("batch")
+            if b is not None:
+                batches.add(str(b))
+            if r.get("point_id") and len(pids) < 5:
+                pids.append(r["point_id"])
+        vals_s = sorted(vals)
+        if vals_s:
+            mid = len(vals_s) // 2
+            vmed = vals_s[mid] if len(vals_s) % 2 == 1 else (vals_s[mid - 1] + vals_s[mid]) / 2.0
+            vmin = vals_s[0]
+            vmax = vals_s[-1]
+        else:
+            vmed = vmin = vmax = None
+        dims_out = {}
+        if ch is not None:
+            dims_out["channel"] = ch
+        if grp is not None:
+            dims_out["group"] = grp
+        summaries.append(
+            {
+                "summary_type": "baseline_noise_cohort_summary",
+                "table_id": tid,
+                "metric": metric,
+                "dimensions": dims_out,
+                "status": status,
+                "control": ctrl,
+                "count": len(rows),
+                "batches": len(batches),
+                "value_min": vmin,
+                "value_median": vmed,
+                "value_max": vmax,
+                "max_abs_deviation": max(devs) if devs else None,
+                "sample_point_ids": pids,
+                "offloaded_to": "_index/result_full.json",
+            }
+        )
+
+    non_normal = [x for x in orig_bna if isinstance(x, dict) and x.get("status") != "normal_baseline_fluctuation"]
+    normal = [x for x in orig_bna if isinstance(x, dict) and x.get("status") == "normal_baseline_fluctuation"]
+    samples = []
+    seen_pids = set()
+    if non_normal and max_samples > 0:
+        ranked_nn = sorted(
+            enumerate(non_normal),
+            key=lambda it: (-abs(_num_or_none(it[1].get("deviation")) or 0.0), it[0]),
+        )
+        for _, x in ranked_nn[: min(12, max_samples)]:
+            pid = x.get("point_id")
+            if pid not in seen_pids:
+                seen_pids.add(pid)
+                samples.append(_compact_bna_item(x))
+    rem = max_samples - len(samples)
+    if normal and rem > 0:
+        step = max(1, len(normal) // rem)
+        for idx in range(0, len(normal), step):
+            if len(samples) >= max_samples:
+                break
+            x = normal[idx]
+            pid = x.get("point_id")
+            if pid not in seen_pids:
+                seen_pids.add(pid)
+                samples.append(_compact_bna_item(x))
+    return summaries + samples
+
+
+def _compact_bna(orig_bna, cur, schema, fits_ok):
+    if not orig_bna:
+        return orig_bna
+
+    def ok(cand_list):
+        return fits_ok(dict(cur, baseline_noise_assessment=cand_list))
+
+    non_normal = [x for x in orig_bna if isinstance(x, dict) and x.get("status") != "normal_baseline_fluctuation"]
+    well_groups = {}
+    for x in orig_bna:
+        if not isinstance(x, dict):
+            continue
+        dims = as_dict(x.get("dimensions"))
+        gk = (x.get("table_id"), dims.get("batch"), dims.get("well"), x.get("status"))
+        if gk not in well_groups:
+            well_groups[gk] = x
+
+    if len(orig_bna) <= 180:
+        cand = [_compact_bna_item(x) for x in orig_bna]
+        if ok(cand):
+            return cand
+
+    if len(well_groups) <= 120:
+        cand = []
+        seen_pids = set()
+        for x in non_normal[:60]:
+            pid = x.get("point_id")
+            if pid not in seen_pids:
+                seen_pids.add(pid)
+                cand.append(_compact_bna_item(x))
+        for x in well_groups.values():
+            if len(cand) >= 120:
+                break
+            pid = x.get("point_id")
+            if pid not in seen_pids:
+                seen_pids.add(pid)
+                cand.append(_compact_bna_item(x))
+        if ok(cand):
+            return cand
+
+    for max_coh, max_samp in ((36, 16), (24, 8), (12, 4), (12, 0)):
+        cand = _build_bna_cohort_summary(orig_bna, max_cohorts=max_coh, max_samples=max_samp)
+        if ok(cand):
+            return cand
+
+    normal = [x for x in orig_bna if isinstance(x, dict) and x.get("status") == "normal_baseline_fluctuation"]
+    for cap in (64, 32, 16, 8, 4, 1, 0):
+        cand = list(non_normal[:cap])
+        if len(cand) < cap and normal:
+            step = max(1, len(normal) // max(1, cap - len(cand)))
+            for idx in range(0, len(normal), step):
+                if len(cand) >= cap:
+                    break
+                cand.append(normal[idx])
+        if ok(cand):
+            return cand
+    return orig_bna
+
+
+def _pack_trends(pool, cur, schema, budget_bytes, fits_ok):
+    if not pool:
+        return pool
+    base_bytes = _json_utf8_bytes(dict(cur, result_trends=[]))
+    avail = max(0, budget_bytes - base_bytes - 128)
+    if _json_utf8_bytes(pool) <= avail:
+        return pool
+
+    first_cohort = set()
+    ranked = []
+    for idx, t in enumerate(pool):
+        if not isinstance(t, dict):
+            ranked.append((1, 1, 1, 0.0, 0.0, idx))
+            continue
+        has_flag = bool(
+            t.get("saturated")
+            or t.get("timestamp_anomalies")
+            or t.get("inflection_points")
+            or t.get("plateau_intervals")
+        )
+        coh = (t.get("table_id"), t.get("metric"), as_dict(t.get("series")).get("group"))
+        is_first = coh not in first_cohort
+        if is_first:
+            first_cohort.add(coh)
+        is_sample = as_dict(t.get("series")).get("group") == "sample"
+        cdelta = abs(_num_or_none(t.get("control_delta")) or 0.0)
+        slp = abs(_num_or_none(t.get("slope")) or 0.0)
+        ranked.append((0 if has_flag else 1, 0 if is_first else 1, 0 if is_sample else 1, -cdelta, -slp, idx))
+
+    ranked.sort()
+    chosen_idx = []
+    used = 2
+    for item in ranked:
+        idx = item[-1]
+        ib = _json_utf8_bytes(pool[idx]) + 1
+        if used + ib <= avail:
+            chosen_idx.append(idx)
+            used += ib
+        elif chosen_idx:
+            break
+    chosen = [pool[i] for i in sorted(chosen_idx)]
+    while chosen and _json_utf8_bytes(dict(cur, result_trends=chosen)) > budget_bytes:
+        chosen.pop()
+    if fits_ok(dict(cur, result_trends=chosen)):
+        return chosen
+    return pool
+
+
+def _compact_result(projected, schema):
+    orig_bytes = _json_utf8_bytes(projected)
+    if orig_bytes <= RESULT_TRIGGER_BYTES:
+        return projected, False, orig_bytes
+
+    base_err_cache = [None]
+
+    def get_base_err_count():
+        if base_err_cache[0] is None:
+            base_err_cache[0] = len(validate_against_contract(projected, schema))
+        return base_err_cache[0]
+
+    cur = dict(projected)
+    req_keys = _top_required_keys(schema)
+    protected = _CORE_KEEP_KEYS | req_keys
+
+    def fits_ok(trial):
+        errs = validate_against_contract(trial, schema)
+        if not errs:
+            return True
+        return len(errs) <= get_base_err_count()
+
+    if isinstance(cur.get("baseline_noise_assessment"), list) and _json_utf8_bytes(cur["baseline_noise_assessment"]) > 6000:
+        cur["baseline_noise_assessment"] = _compact_bna(cur["baseline_noise_assessment"], cur, schema, fits_ok)
+
+    if _json_utf8_bytes(cur) > RESULT_TARGET_BYTES:
+        if isinstance(cur.get("uncertainty"), list) and _json_utf8_bytes(cur["uncertainty"]) > 2500:
+            cand_unc = _compact_str_list(cur["uncertainty"], max_per_group=2, max_items=20)
+            if cand_unc and fits_ok(dict(cur, uncertainty=cand_unc)):
+                cur["uncertainty"] = cand_unc
+        if isinstance(cur.get("basis_and_risks"), list) and _json_utf8_bytes(cur["basis_and_risks"]) > 3000:
+            dicts = [x for x in cur["basis_and_risks"] if isinstance(x, dict)]
+            others = [x for x in cur["basis_and_risks"] if not isinstance(x, dict)]
+            cand_br = dicts + _compact_str_list(others, max_per_group=2, max_items=20)
+            if fits_ok(dict(cur, basis_and_risks=cand_br)):
+                cur["basis_and_risks"] = cand_br
+
+    if _json_utf8_bytes(cur) > RESULT_TARGET_BYTES:
+        if isinstance(cur.get("assumptions"), dict) and "assumptions" not in req_keys and _json_utf8_bytes(cur["assumptions"]) > 2000:
+            assump = {}
+            for ak, av in cur["assumptions"].items():
+                if ak == "_advisory_issues" and isinstance(av, list):
+                    assump[ak] = _compact_str_list(av, max_per_group=2, max_items=12)
+                elif _json_utf8_bytes(av) > 800:
+                    assump[ak] = {
+                        "offloaded_to": "_index/result_full.json",
+                        "entries": len(av) if isinstance(av, (dict, list)) else 1,
+                    }
+                else:
+                    assump[ak] = av
+            if fits_ok(dict(cur, assumptions=assump)):
+                cur["assumptions"] = assump
+
+    if _json_utf8_bytes(cur) > RESULT_TARGET_BYTES:
+        extra_keys = sorted(
+            [k for k in cur if k not in protected],
+            key=lambda k: -_json_utf8_bytes(cur[k]),
+        )
+        for k in extra_keys:
+            if _json_utf8_bytes(cur) <= RESULT_TARGET_BYTES:
+                break
+            if _json_utf8_bytes(cur[k]) <= 600:
+                continue
+            trial = dict(cur)
+            del trial[k]
+            if fits_ok(trial):
+                cur = trial
+
+    if _json_utf8_bytes(cur) > RESULT_TARGET_BYTES and isinstance(cur.get("result_trends"), list):
+        orig_trends = cur["result_trends"]
+        trimmed = [_compact_trend_item(t) for t in orig_trends]
+        pool = trimmed if fits_ok(dict(cur, result_trends=trimmed)) else list(orig_trends)
+        cur["result_trends"] = _pack_trends(pool, cur, schema, RESULT_TARGET_BYTES - 512, fits_ok)
+
+    if isinstance(cur.get("change_records"), list):
+        note = f"offloaded_full_result:_index/result_full.json (orig_bytes={orig_bytes})"
+        if note not in cur["change_records"]:
+            trial_cr = cur["change_records"] + [note]
+            if fits_ok(dict(cur, change_records=trial_cr)):
+                cur["change_records"] = trial_cr
+
+    if _json_utf8_bytes(cur) > RESULT_TARGET_BYTES:
+        if isinstance(cur.get("baseline_noise_assessment"), list) and len(cur["baseline_noise_assessment"]) > 12:
+            bna_small = _build_bna_cohort_summary(projected.get("baseline_noise_assessment", []), max_cohorts=12, max_samples=4)
+            if fits_ok(dict(cur, baseline_noise_assessment=bna_small)):
+                cur["baseline_noise_assessment"] = bna_small
+        if _json_utf8_bytes(cur) > RESULT_TARGET_BYTES and isinstance(cur.get("anomalies"), list) and _json_utf8_bytes(cur["anomalies"]) > 15000:
+            compact_anom = [_compact_anom_item(a) for a in cur["anomalies"]]
+            if fits_ok(dict(cur, anomalies=compact_anom)):
+                cur["anomalies"] = compact_anom
+        if _json_utf8_bytes(cur) > RESULT_TARGET_BYTES and isinstance(cur.get("result_trends"), list):
+            cur["result_trends"] = _pack_trends(cur["result_trends"], cur, schema, RESULT_TARGET_BYTES - 256, fits_ok)
+        if _json_utf8_bytes(cur) > RESULT_HARD_BYTES:
+            for k in sorted([k for k in cur if k not in req_keys and k not in {"case_id", "status", "summary", "anomalies", "causal_hypotheses", "followup_experiments", "uncertainty", "change_records"}], key=lambda x: -_json_utf8_bytes(cur[x])):
+                if _json_utf8_bytes(cur) <= RESULT_TARGET_BYTES:
+                    break
+                trial = dict(cur)
+                del trial[k]
+                if fits_ok(trial):
+                    cur = trial
+
+    require(_json_utf8_bytes(cur) <= RESULT_HARD_BYTES, "compacted result exceeds 72000 bytes")
+    if not fits_ok(cur):
+        raise ValueError("compacted result violates output_contract")
+    return cur, True, orig_bytes
+
+
+def compile_case(w, inv, f, h, m, case, draft, append, projection, full_sink=None):
     schema, notes = contract(case)
     require(digest(case) == inv["case_digest"], "case content drift")
     require(case.get("case_id") == inv["case_id"] and inv["case_id"] != None, "case_id")
     p = m["payload"]
     claims = p["claims"]
+    advisory = []
+    for item in as_list(f.get("advisory_issues")) + as_list(
+        as_dict(f.get("assumptions")).get("_advisory_issues")
+    ):
+        text = str(item)
+        if text and text not in advisory:
+            advisory.append(text)
+    plan_controls = load(w / "analysis_plan_lock.json").get("controls") or []
+    points = as_list(f.get("anomalies")) + as_list(f.get("baseline_noise_assessment"))
+    abstract_only = any(
+        isinstance(a, dict) and a.get("availability") == "abstract_only_insufficient"
+        for a in as_list(inv.get("assets"))
+    )
+    complete = not (
+        abstract_only
+        and not any(pt.get("control") for pt in points if isinstance(pt, dict))
+        and not plan_controls
+    )
     uncertainty = (
         (p.get("uncertainty") or [])
         + inv["ambiguities_retained"]
         + inv["blocking_issues"]
         + ["筛查阈值不证明因果，待独立复核。"]
     )
+    for item in advisory:
+        if item not in uncertainty:
+            uncertainty.append(item)
+    if not complete:
+        uncertainty.append(
+            "honest_degradation: missing all controls under abstract_only_insufficient protocol"
+        )
     sources = [
         {k: a.get(k) for k in ("asset_id", "source", "sha256", "status")} for a in inv["assets"]
     ]
@@ -84,11 +669,12 @@ def compile_case(w, inv, f, h, m, case, draft, append, projection):
             elements=f["element_refs"],
             steps=h["verification_steps"],
             parameters=inv["parameter_ranges"],
-            controls=load(w / "analysis_plan_lock.json")["controls"],
+            controls=plan_controls,
         ),
         basis_and_risks=claims + uncertainty,
         confirmation_items=[x["human_confirmation_items"] for x in h["followup_experiments"]],
     )
+    all_quotes = collect_payload_quotes(p)
     check_text(
         {
             k: v
@@ -97,6 +683,7 @@ def compile_case(w, inv, f, h, m, case, draft, append, projection):
         },
         f,
         w,
+        quotes=all_quotes,
     )
 
     def fill(v):
@@ -117,7 +704,7 @@ def compile_case(w, inv, f, h, m, case, draft, append, projection):
     for k, v in {**as_dict(p.get("contract_values")), **projection}.items():
         require(k not in data, "reserved " + k)
         data[k] = fill(v)
-    check_text(draft, f, w)
+    check_text(draft, f, w, quotes=all_quotes)
     known = {c["id"] for c in claims}
     require(
         all(len(claim_tags(line, known)) <= 12 for line in draft.splitlines()),
@@ -130,17 +717,22 @@ def compile_case(w, inv, f, h, m, case, draft, append, projection):
         sections.append("## " + str(len(sections) + 1) + ". " + title + "\n")
 
     def add(line):
-        sections[-1] += "\n" + line + "\n"
+        if line:
+            sections[-1] += "\n" + line + "\n"
+
+    chunk_rows = lines(chunks_path(w))
+    chunk_by_anchor = {x["anchor"]: x for x in chunk_rows}
 
     section("盘点、要素与歧义")
-    add("输入版本见文末。要素定位 " + dump(f["element_refs"]))
+    elem_rows = []
     for k, anchor in f["element_refs"].items():
-        block = next(
-            (x for x in lines(w / "context_chunks.jsonl") if x["anchor"] == anchor), None
-        )
-        add(k + " · " + anchor + " · " + (block["text"][:250] if block else "材料缺失"))
-    for x in uncertainty:
-        add("- " + str(x))
+        block = chunk_by_anchor.get(anchor)
+        excerpt = block["text"][:250].replace("\n", " ") if block else "材料缺失"
+        elem_rows.append([k, anchor, excerpt])
+    add(md_table(["要素类别", "定位锚点", "原文摘录"], elem_rows))
+    if uncertainty:
+        add(md_bullets([str(x) for x in uncertainty]))
+
     accounting = load(w / "row_accounting.json")
     for t in inv["tables"]:
         if t["table_id"] not in accounting:
@@ -151,112 +743,136 @@ def compile_case(w, inv, f, h, m, case, draft, append, projection):
                 + t["source"]
                 + " "
                 + t["sheet"]
-                + " · 未纳入定量拟合，保留原始口径。"
+                + " 未参与分析 (n="
+                + str(t["n"])
+                + ")"
             )
-    section("清洗守恒与分布变化")
-    add(dump(f["summary"]))
-    for tid, cols in load(w / "distribution_shifts.json").items():
-        for k, v in cols.items():
-            add(
-                f"- {tid} {k} · n {v['before']['n']} → {v['after']['n']} · median {v['before'].get('median')} → {v['after'].get('median')}"
-            )
-    section("走势与转折")
-    add("按横坐标汇总中位数。OLS 区间假设残差独立同方差，重复测量仅作描述。")
-    for t in f["result_trends"]:
-        add(
-            "- "
-            + t["source"]
-            + " "
-            + t["sheet"]
-            + " "
-            + t["metric"]
-            + " "
-            + dump(t["series"])
-            + " · "
-            + dump(
-                {
-                    k: t[k]
-                    for k in [
-                        "window",
-                        "control_ref",
-                        "fitting_method",
-                        "slope",
-                        "ci95",
-                        "r2",
-                        "rmse",
-                        "theil_sen",
-                        "spearman",
-                        "inflection_points",
-                        "plateau_intervals",
-                        "control_delta",
-                        "unit",
-                    ]
-                }
-            )
-        )
-    section("异常与正常波动")
-    add("分层筛查参数 " + dump(f["thresholds"]) + "。正常和无法判断的点逐行列于审计表。")
-    for r in f["anomalies"]:
-        add(
-            "- "
-            + r["anomaly_id"]
-            + " "
-            + r["source"]
-            + " "
-            + r["sheet"]
-            + " row "
-            + str(r["row"])
-            + " "
-            + dump(r["dimensions"])
-            + " · "
-            + r["metric"]
-            + " Δ "
-            + str(r["deviation"])
-            + " Z "
-            + str(r["modified_z"])
-        )
-    section("候选原因与反证")
-    for c in h["causal_hypotheses"]:
-        add(
-            f"{c['evidence_strength_rank']}. {c['hypothesis']} · 支持 {dump(c['supporting_evidence'])} · 反证 {dump(c['excluding_or_counter_evidence'])} · {c['correlation_not_causation_risk']}"
-        )
-    section("复核与下轮建议")
-    for x in h["verification_steps"] + h["followup_experiments"]:
-        add("- " + dump({k: v for k, v in x.items() if k != "element_refs"}))
-    section("图形审计与复算")
+
+    section("数据清洗与行账守恒")
+    s_sum = f["summary"]
     add(
-        "SVG 逆算 "
-        + dump(load(w / "viz_audit.json"))
-        + "。运行 python3 -B repro_exp_analysis.py 复算。"
+        f"总输入 {s_sum['input_rows']} 行 · 保留 {s_sum['kept']} 行 · 缺失排除 {s_sum['missing_excluded']} 行 · "
+        f"无效隔离 {s_sum['invalid_quarantined']} 行 · 去重合并 {s_sum['dedup_merged']} 行 · "
+        f"拟合曲线 {s_sum['curves']} 条 · 异常点 {s_sum['anomalies']} 个"
     )
+    shifts = load(w / "distribution_shifts.json")
+    clean_rows = []
+    for tid, count in accounting.items():
+        sh_str = _fmt_inline(shifts.get(tid, {}))
+        clean_rows.append([
+            tid,
+            count.get("input_rows", 0),
+            count.get("kept", 0),
+            count.get("missing_excluded", 0),
+            count.get("invalid_quarantined", 0),
+            count.get("dedup_merged", 0),
+            sh_str[:160],
+        ])
+    add(md_table(["表ID", "输入", "保留", "缺失", "无效", "去重", "分布前后变化"], clean_rows))
+
+    section("趋势、平台与对照")
+    trend_rows = []
+    for t in f["result_trends"]:
+        infl_s = "; ".join(f"x={ip.get('x')}, Δslope={ip.get('delta_slope', '—')}" for ip in t["inflection_points"]) or "无"
+        plat_s = "; ".join(f"{pl.get('window')} (mean={pl.get('mean', '—')})" for pl in t["plateau_intervals"]) or "无"
+        trend_rows.append([
+            t["table_id"],
+            t["metric"],
+            t["unit"],
+            _fmt_inline(t["series"]),
+            t["slope"],
+            infl_s,
+            plat_s,
+            t["control_delta"] if t["control_delta"] is not None else "—",
+        ])
+    add(md_table(["表ID", "指标", "单位", "序列", "斜率", "转折点", "平台区间", "对照差值"], trend_rows))
+
+    section("离群与局部异常")
+    anom_rows = [
+        [
+            r["anomaly_id"],
+            r["source"],
+            r["sheet"],
+            r["row"],
+            _fmt_inline(r["dimensions"]),
+            r["metric"],
+            r["deviation"],
+            r["modified_z"] if r["modified_z"] is not None else "—",
+        ]
+        for r in f["anomalies"]
+    ]
+    add(md_table(["异常ID", "来源", "Sheet", "行号", "维度", "指标", "偏差", "Modified Z"], anom_rows) if anom_rows else "- 未检出局部异常点")
+
+    section("候选原因与反证")
+    cause_lines = []
+    for c in h["causal_hypotheses"]:
+        sup_txt = "; ".join(_fmt_ev_item(e) for e in c["supporting_evidence"])
+        cnt_txt = "; ".join(_fmt_ev_item(e) for e in c["excluding_or_counter_evidence"])
+        cause_lines.append(
+            f"{c['evidence_strength_rank']}. [{c['id']}] {c['hypothesis']} | 支持: {sup_txt} | 反证/缺口: {cnt_txt} | 风险警示: {c['correlation_not_causation_risk']}"
+        )
+    add(md_bullets(cause_lines) if cause_lines else "- 无候选异常归因假说（异常数为 0）")
+
+    section("复核与下轮建议")
+    step_rows = [
+        [
+            x.get("cause_id", "—"),
+            x["target_asset_id"],
+            x["target_location"],
+            x["execution_instruction"],
+            x["expected_pass_criteria"],
+            x["decision_if_pass"],
+            x["decision_if_fail"],
+        ]
+        for x in h["verification_steps"]
+    ]
+    add(md_table(["关联原因", "目标资产", "定位", "复核指令", "通过标准", "通过决策", "失败决策"], step_rows))
+    follow_lines = [
+        f"cause={x.get('cause_id', '—')} | 缺口={x['evidence_gap']} | 新增对照={_fmt_inline(x['controls_added'])} | "
+        f"耗时成本={_fmt_inline(x['time_cost_impact'])} | 安全界限={_fmt_inline(x['parameter_safety_bounds'])} | "
+        f"人工确认={_fmt_inline(x['human_confirmation_items'])}"
+        for x in h["followup_experiments"]
+    ]
+    add(md_bullets(follow_lines))
+
+    section("图形审计与复算")
+    viz = load(w / "viz_audit.json")
+    add(f"SVG 逆算审计：max_error={viz.get('max_error')}，校验点={_fmt_inline(viz.get('counts', {}))}。运行 python3 -B repro_exp_analysis.py 复算。")
     for name in ["trend_inflection_and_plateau", "multidim_anomaly_control_chart"]:
         add("![" + name + "](charts/" + name + ".svg)")
     add(
-        "\x60\x60\x60mermaid\ngraph LR\n A[定位偏离] --> B[匹配对照] --> C[查找反证] --> D[独立复测]\n\x60\x60\x60"
+        "```mermaid\ngraph LR\n A[定位偏离] --> B[匹配对照] --> C[查找反证] --> D[独立复测]\n```"
     )
+
     section("证据链与版本")
     lookup = count_lookup(w, f)
 
     def render(text):
         filled = template_backfill(text, data)
-        require(not verify_exp_numbers(filled, f["summary"], lookup), "unverified number")
+        require(not verify_exp_numbers(filled, f["summary"], lookup, quotes=all_quotes), "unverified number")
         return filled
 
     add(render(draft))
     for c in claims:
         tag = "[" + c["id"] + "]"
         require(append or tag in draft or not draft, "missing claim")
+        anchors_all = [a for ev in c["evidence"] for a in ev_anchors(ev)]
+        quotes_all = [ev_quotes_text(ev) for ev in c["evidence"][:12] if ev_quotes_text(ev)]
         add(
             tag
             + " "
             + render(c["text"]).replace("\n", " ")
             + " · "
-            + compact([e["anchor"] for e in c["evidence"]])
+            + compact(anchors_all)
             + " · "
-            + " / ".join(e["quote"].replace("\n", " ") for e in c["evidence"][:12])
+            + " / ".join(quotes_all)
         )
-    for x in sources:
-        add("- " + dump(x))
+    add(
+        md_table(
+            ["资产ID", "来源", "SHA-256", "状态"],
+            [[x.get("asset_id", "—"), x.get("source", "—"), x.get("sha256", "—"), x.get("status", "—")] for x in sources],
+        )
+    )
     audit = [
         dict(r, claim_ids=compact(sorted(known)))
         for r in f["result_trends"] + f["anomalies"] + f["baseline_noise_assessment"]
@@ -269,14 +885,24 @@ def compile_case(w, inv, f, h, m, case, draft, append, projection):
         )
         for c in h["causal_hypotheses"] or [{}]
     ]
-    brief = make_brief(data)
+    brief_data = dict(
+        data, status=status_of(schema, complete) or ("complete" if complete else "partial")
+    )
+    brief = make_brief(brief_data)
     artifacts = {
         REPORT: "\n".join(sections),
         "anomaly_and_trend_audit.csv": csv_text(audit),
         "causal_and_verification_matrix.csv": csv_text(matrix),
         BRIEF: brief,
     }
-    return project(data, schema), artifacts, schema
+    projected = project(data, schema, complete)
+    if full_sink is not None:
+        full_sink["result"] = projected
+    compacted_res, was_compacted, orig_bytes = _compact_result(projected, schema)
+    if full_sink is not None:
+        full_sink["compacted"] = was_compacted
+        full_sink["orig_bytes"] = orig_bytes
+    return compacted_res, artifacts, schema
 
 
 def main(a):
@@ -292,13 +918,33 @@ def main(a):
     ]
     m = load(w / "reconciled_exp_metrics.json")
     require(m == reconcile(w, inv, f, h, m["payload"]), "reconcile stale")
-    result, art, schema = compile_case(w, inv, f, h, m, *args)
+    full_box = {}
+    result, art, schema = compile_case(w, inv, f, h, m, *args, full_sink=full_box)
     for k, v in art.items():
         write(o / k, v)
+    full_path = o / "_index/result_full.json"
+    if full_box.get("compacted"):
+        full_obj = full_box["result"]
+        require(full_box.get("orig_bytes", 0) <= INDEX_MAX_BYTES, "result_full exceeds 20MB")
+        index_dir = o / "_index"
+        index_files = (
+            sum(1 for fp in index_dir.rglob("*") if fp.is_file() and fp != full_path)
+            if index_dir.is_dir()
+            else 0
+        )
+        require(index_files + 1 <= INDEX_MAX_FILES, "index file count exceeds 200")
+        write(full_path, full_obj)
+    else:
+        if full_path.exists():
+            full_path.unlink()
+        if (o / "_index").is_dir() and not any((o / "_index").iterdir()):
+            (o / "_index").rmdir()
     write(w / "compile_inputs.json", args)
     candidate = dict(case_id=inv["case_id"], result=result)
     write(w / "candidate.json", candidate)
-    write(o / "result.json", downgrade(result, schema, ["pending audit"]))
+    pending_doc = downgrade(result, schema, ["pending audit"])
+    require(_json_utf8_bytes(pending_doc) <= RESULT_HARD_BYTES, "pending result exceeds 72000 bytes")
+    write(o / "result.json", pending_doc)
     trace(
         w,
         "compile",
@@ -306,7 +952,23 @@ def main(a):
         initial=sha(o / "result.json"),
         inputs=digest(args),
     )
-    write(o / TRACE, lines(w / "tool_trace.jsonl"))
+    write(o / TRACE, read_trace(w))
+    art_shas = {}
+    for name in [REPORT, BRIEF] + sorted(path.name for path in o.glob("*.csv")):
+        art_shas[name] = sha(o / name)
+    write(
+        w / "checkpoints/S05_compile.json",
+        dict(
+            inv=digest(inv),
+            f=digest(f),
+            h=digest(h),
+            m=digest(m),
+            args=digest(args),
+            candidate=digest(candidate),
+            result=digest(result),
+            art_shas=art_shas,
+        ),
+    )
     return dict(pending_audit=True)
 
 

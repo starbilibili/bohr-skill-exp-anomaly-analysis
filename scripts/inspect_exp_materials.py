@@ -19,7 +19,7 @@ def main(a):
         if a.cols:
             rows = [{k: r[k] for k in a.cols.split(",")} for r in rows]
     elif a.search:
-        rows = lines(w / "context_chunks.jsonl")
+        rows = lines(chunks_path(w))
     elif a.anomalies:
         rows = load(w / "trend_and_anomaly_frozen.json")["anomalies"]
     else:
@@ -41,7 +41,7 @@ def main(a):
     off = max(0, a.offset)
     print(
         "\n".join(map(dump, rows[off : off + max(0, min(50, a.limit))]))[
-            : max(0, min(6000, a.max_chars) - 1)
+            : max(0, min(HARD_MAX_CHARS, max(128, a.max_chars)) - 1)
         ]
     )
     trace(w, "inspect")
@@ -53,7 +53,7 @@ def options():
         p.add_argument("--" + k, action="store_true")
     for k in "table rows sheet cols cohort search".split():
         p.add_argument("--" + k)
-    for k, v in dict(offset=0, limit=20, max_chars=6000).items():
+    for k, v in dict(offset=0, limit=20, max_chars=HARD_MAX_CHARS).items():
         p.add_argument("--" + k.replace("_", "-"), type=int, default=v)
     return p
 

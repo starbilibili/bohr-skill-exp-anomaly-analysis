@@ -153,6 +153,12 @@ def probes(tmp):
     )
     require(compute(inv, p0)[0]["blocking_issues"][0].startswith("empty_after_filter"), "empty")
     require(RULE["ordinal"][-3:] == ["Stage I", "Stage II", "Stage III"], "ordinal")
+    require(sm.convert("100", "ug/mL", "mg/mL", RULE) == sm.D("0.1"), "conc unit")
+    d_med = sm.spread_dec([sm.D("1000000000000000000000000"), sm.D("1000000000000000000000000"), sm.D("1000000000000000000000001"), sm.D("1000000000000000000000050")])["median_dec"]
+    require(float(sm.D("1000000000000000000000050") - d_med) > 49.0, "decimal28")
+    require(sm.detect_modes([0.098, 0.099, 0.101, 0.102, 0.298, 0.299, 0.301, 0.302], 4) is not None, "bimodal")
+    require(sm.detect_modes([0.05, 0.052, 0.055, 0.06, 0.068, 0.085, 0.14, 0.35], 4) is None, "skewed")
+    require(not re.search(r"\bdump\(|json\.dumps\(", (ROOT / "scripts/contract_compiler.py").read_text("utf-8")), "zero dump")
 
 
 def github(root):
@@ -167,7 +173,7 @@ def github(root):
 def package(root, tmp, strict=False):
     items = list(root.rglob("*"))
     files = [p for p in items if p.is_file()]
-    require(len(files) == 35 + int((root / "GITHUB_URL.txt").is_file()), "count")
+    require(len(files) == 42 + int((root / "GITHUB_URL.txt").is_file()) and len(files) <= 50, "count")
     require(
         all(
             not p.is_symlink()
@@ -187,7 +193,7 @@ def package(root, tmp, strict=False):
             size <= 500000
             and "\0" not in text
             and (
-                p.suffix in ".md .txt .json .yaml .csv .py".split()
+                p.suffix in ".md .txt .json .yaml .yml .csv .bib .tex .py".split()
                 or p.name == "LICENSE"
             ),
             "file " + p.name,
@@ -209,13 +215,20 @@ def package(root, tmp, strict=False):
     estimate = len(re.findall(r"[^\x00-\x7f]|[a-zA-Z0-9]{1,4}|[^\s\w]|\n", skill)) + len(
         re.findall(r"[^\x00-\x7f]", skill)
     )
+    core_dir = root / "scripts/harness_core"
+    core_names = ["__init__.py", "bootstrap_skeleton.py", "bounded_io.py", "common_schema.py", "error_accumulator.py", "skill_runner.py"]
     require(
-        175 <= len(skill.splitlines()) <= 195
+        core_dir.is_dir() and all((core_dir / n).is_file() for n in core_names) and (root / "scripts/skill_runner.py").is_file(),
+        "harness_core",
+    )
+    require(
+        40 <= len(skill.splitlines()) <= 200
+        and len(skill.encode("utf-8")) <= 6800
         and estimate < 3000
         and skill.startswith(
             "---\nname: experimental-result-anomaly-investigation\ndescription: "
         ),
-        "skill " + str(estimate),
+        "skill " + str(len(skill.encode("utf-8"))) + "B/" + str(len(skill.splitlines())) + "L",
     )
     require(
         50 <= len(doc.splitlines()) <= 70
@@ -225,7 +238,7 @@ def package(root, tmp, strict=False):
     )
     if strict or (root / "GITHUB_URL.txt").exists():
         github(root)
-    return dict(files=len(files), bytes=total, skill_estimate=estimate)
+    return dict(files=len(files), bytes=total, skill_bytes=len(skill.encode("utf-8")), skill_lines=len(skill.splitlines()), skill_estimate=estimate)
 
 
 def main():

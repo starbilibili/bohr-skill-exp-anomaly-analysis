@@ -1,9 +1,104 @@
 import copy
 from trend_and_anomaly_engine import *
-from exp_result_inventory import files, parse
+from exp_result_inventory import extract_entities, files, norm_entity, parse
 
 FROZEN = "trend_and_anomaly_frozen.json"
 CAUSE = "causal_and_followup_frozen.json"
+
+_CELL_ANCHOR_RX = re.compile(r"(?i)^(T\d+):r(\d+):(.+)$")
+_BATCH_COL_RX = re.compile(r"(?i)(?:^|[^a-z0-9])batch(?:$|[^a-z0-9])|批")
+_VAGUE_TREND_RX = re.compile(r"^(?:观察|查看|了解)(?:实验)?数据(?:走势|趋势)$")
+_QUANT_PASS_RX = re.compile(
+    r"[<>≤≥=±]|<=|>=|%|(?<![A-Za-z])(?:AU|mAU|min|h|°C|K|mg|ug|mV|V|Z|MAD|SD|CV|IQR)(?![A-Za-z])"
+    r"|slope|斜率|偏差|diff|p\s*[<≤=]|以内|以下|以上|非零"
+)
+
+
+def known_entity_keys(inv):
+    known = {k: set() for k in ("runs", "batches", "channels", "tables")}
+    ei = as_dict(inv.get("entity_index"))
+    if ei:
+        for kind in known:
+            for value in as_list(ei.get(kind)):
+                known[kind].add(norm_entity(kind, value))
+            for value in as_list(as_dict(ei.get("normalized_keys")).get(kind)):
+                known[kind].add(norm_entity(kind, value))
+        for tid, values in as_dict(ei.get("table_batches")).items():
+            known["tables"].add(norm_entity("tables", tid))
+            for value in as_list(values):
+                known["batches"].add(norm_entity("batches", value))
+        for tid, values in as_dict(ei.get("table_channels")).items():
+            known["tables"].add(norm_entity("tables", tid))
+            for value in as_list(values):
+                known["channels"].add(norm_entity("channels", value))
+        if known["tables"]:
+            return known
+    for table in inv.get("tables") or []:
+        tid = table.get("table_id")
+        if tid:
+            known["tables"].add(norm_entity("tables", tid))
+        for row in table.get("rows") or []:
+            for column, value in row.items():
+                for run in extract_entities(str(value))["runs"]:
+                    known["runs"].add(norm_entity("runs", run))
+                if _BATCH_COL_RX.search(str(column)) and str(value).strip():
+                    known["batches"].add(norm_entity("batches", value))
+                if re.search(r"(?i)(?:^|[^a-z0-9])channel(?:$|[^a-z0-9])|通道", str(column)) and str(value).strip():
+                    known["channels"].add(norm_entity("channels", value))
+    return known
+
+
+def normalized_mentions(text):
+    raw = extract_entities(text)
+    return raw, {
+        kind: {norm_entity(kind, value) for value in values}
+        for kind, values in raw.items()
+    }
+
+
+def _evidence_anchors(ev):
+    out = []
+    for key in ("anchor", "source_anchor"):
+        value = ev.get(key)
+        if value and value not in out:
+            out.append(value)
+    for value in as_list(ev.get("anchors")):
+        if value and value not in out:
+            out.append(value)
+    for value in as_dict(ev.get("anchor_quotes")):
+        if value and value not in out:
+            out.append(value)
+    return out
+
+
+def _quote_for_anchor(ev, anchor, anchors):
+    parts = []
+    aq = as_dict(ev.get("anchor_quotes"))
+    if anchor in aq and isinstance(aq[anchor], str):
+        parts.append(aq[anchor])
+    primary = ev.get("anchor") or ev.get("source_anchor")
+    if anchor == primary and isinstance(ev.get("quote"), str):
+        parts.append(ev["quote"])
+    quotes = as_list(ev.get("quotes"))
+    if quotes and anchor in anchors:
+        idx = anchors.index(anchor)
+        if idx < len(quotes) and isinstance(quotes[idx], str):
+            parts.append(quotes[idx])
+    return "\n".join(parts)
+
+
+def _anchor_entity_sets(ev, anchor, ei, ev_map):
+    _, normed = normalized_mentions(str(as_dict(ev_map.get(anchor)).get("text", "")))
+    anchored = as_dict(as_dict(ei.get("anchor_entities")).get(anchor))
+    for kind in ("batches", "channels", "runs", "tables"):
+        for value in as_list(anchored.get(kind)):
+            normed[kind].add(norm_entity(kind, value))
+    quote = _quote_for_anchor(ev, anchor, _evidence_anchors(ev))
+    if quote:
+        _, qnorm = normalized_mentions(quote)
+        for kind in normed:
+            normed[kind].update(qnorm[kind])
+    return normed
 
 
 def verify(w, inv, f, plan, review=None):
@@ -34,30 +129,90 @@ def verify(w, inv, f, plan, review=None):
     require((causes or not anomalies) and steps and follow, "missing review actions")
     ids = set()
     covered = set()
-    for h in causes:
-        target = h["target_anomaly_ids"]
-        require(
-            set(h)
-            <= set(
-                "id hypothesis target_anomaly_ids dimensions scope supporting_evidence excluding_or_counter_evidence".split()
-            ),
-            "unsupported hypothesis field",
-        )
-        require(target and set(target) <= set(anomalies), "false attribution")
-        covered.update(target)
-        require(h["id"] not in ids and h["hypothesis"].strip(), "cause id")
-        ids.add(h["id"])
-        sup = h["supporting_evidence"]
-        counter = h["excluding_or_counter_evidence"]
-        require(
-            isinstance(sup, list) and sup and isinstance(counter, list) and counter,
-            "counter evidence required",
-        )
-        for ev in sup + counter:
+    acc = ErrorAccumulator("execute")
+    allowed_h_fields = set(
+        "id hypothesis target_anomaly_ids dimensions scope supporting_evidence excluding_or_counter_evidence".split()
+    )
+    tables_by_id = {t["table_id"]: t for t in inv.get("tables", [])}
+    tables_by_norm = {norm_entity("tables", k): v for k, v in tables_by_id.items()}
+    ei = as_dict(inv.get("entity_index"))
+    known_entities = known_entity_keys(inv)
+    ev_map = evidence_map(w)
+    normal_controls = defaultdict(list)
+    for b in f["baseline_noise_assessment"]:
+        if b["control"] and b["status"] == "normal_baseline_fluctuation":
+            z = b["dimensions"]
+            normal_controls[(b["table_id"], b["metric"], z.get("batch"), b["x"])].append(b)
+    chunk_anchors = defaultdict(list)
+    for b in lines(chunks_path(w)):
+        if not b["in_references"] and ":" in b["anchor"]:
+            chunk_anchors[b["anchor"].split(":", 1)[0]].append(b["anchor"])
+    for idx, h in enumerate(causes):
+        hpath = f"$.causal_hypotheses[{idx}]"
+        target = as_list(h.get("target_anomaly_ids"))
+        valid_targets = [x for x in target if x in anomalies]
+        hyp_text = as_str(h.get("hypothesis"))
+        raw_hyp, norm_hyp = normalized_mentions(hyp_text)
+        for kind, values in raw_hyp.items():
+            for value in values:
+                if norm_entity(kind, value) not in known_entities[kind]:
+                    acc.add(
+                        "FABRICATED_ENTITY",
+                        f"fabricated entity in hypothesis: {value}",
+                        path=hpath + ".hypothesis",
+                        fix_hint="Use only entities present in the inventory tables or non-reference evidence.",
+                    )
+        target_tables = {
+            norm_entity("tables", anomalies[x]["table_id"])
+            for x in valid_targets
+            if anomalies[x].get("table_id")
+        }
+        target_batches = {
+            norm_entity("batches", anomalies[x].get("dimensions", {}).get("batch"))
+            for x in valid_targets
+            if anomalies[x].get("dimensions", {}).get("batch")
+        }
+        target_point_ids = {anomalies[x]["point_id"] for x in valid_targets}
+        target_ids = set(valid_targets)
+        hyp_batches = norm_hyp["batches"]
+        hyp_tables = norm_hyp["tables"]
+        acc.check(set(h) <= allowed_h_fields, "UNSUPPORTED_HYP_FIELD", "unsupported hypothesis field", path=hpath)
+        acc.check(bool(target) and set(target) <= set(anomalies), "FALSE_ATTRIBUTION", "false attribution", path=hpath + ".target_anomaly_ids")
+        covered.update(x for x in target if x in anomalies)
+        hid = as_str(h.get("id"))
+        acc.check(bool(hid) and hid not in ids and bool(as_str(h.get("hypothesis")).strip()), "CAUSE_ID", "cause id", path=hpath + ".id")
+        if hid:
+            ids.add(hid)
+        sup = h.get("supporting_evidence")
+        counter = h.get("excluding_or_counter_evidence")
+        ev_list_ok = isinstance(sup, list) and bool(sup) and isinstance(counter, list) and bool(counter)
+        acc.check(ev_list_ok, "COUNTER_EVIDENCE_REQUIRED", "counter evidence required", path=hpath)
+        if not ev_list_ok:
+            continue
+        cross_seen = set()
+
+        def add_cross(message, path):
+            if message not in cross_seen:
+                cross_seen.add(message)
+                acc.add(
+                    "CROSS_RECORD_MISMATCH",
+                    message,
+                    path=path,
+                    fix_hint="Bind evidence from the same table, batch, and channel as the target anomaly and hypothesis.",
+                )
+
+        for eidx, ev in enumerate(sup + counter):
+            epath = f"{hpath}.evidence[{eidx}]"
+            is_counter = eidx >= len(sup)
+            is_support = not is_counter
+            if not isinstance(ev, dict):
+                acc.add("EVIDENCE_FORMAT", "evidence format", path=epath)
+                continue
             if "gap" in ev:
-                require(ev in counter and len(ev["gap"].strip()) >= 6, "explicit gap required")
+                acc.check(ev in counter and len(as_str(ev.get("gap")).strip()) >= 6, "EXPLICIT_GAP_REQUIRED", "explicit gap required", path=epath)
             elif "point_id" in ev:
-                require(set(ev) == {"point_id"}, "do not transcribe point values")
+                if not acc.check(set(ev) == {"point_id"}, "POINT_TRANSCRIPTION", "do not transcribe point values", path=epath):
+                    continue
                 point = next(
                     (
                         x
@@ -66,58 +221,144 @@ def verify(w, inv, f, plan, review=None):
                     ),
                     None,
                 )
-                require(
-                    point and (ev not in sup or point.get("anomaly_id") in target),
-                    "unsupported point",
-                )
-                ev.update(
-                    value=point["value"],
-                    deviation=point["deviation"],
-                    dimensions=point["dimensions"],
-                )
+                if acc.check(bool(point) and (ev not in sup or point.get("anomaly_id") in target), "UNSUPPORTED_POINT", "unsupported point", path=epath):
+                    ev.update(
+                        value=point["value"],
+                        deviation=point["deviation"],
+                        dimensions=point["dimensions"],
+                    )
+                if point and is_counter:
+                    sham = (
+                        point.get("status") == "true_anomaly"
+                        or point.get("point_id") in target_point_ids
+                        or point.get("anomaly_id") in target_ids
+                    )
+                    acc.check(
+                        not sham,
+                        "SHAM_COUNTEREVIDENCE",
+                        "target/true anomaly cannot serve as counterevidence",
+                        path=epath,
+                    )
+                    point_batch = as_dict(point.get("dimensions")).get("batch")
+                    point_batch_norm = norm_entity("batches", point_batch) if point_batch else ""
+                    batch_ok = (
+                        not target_batches
+                        or not point_batch_norm
+                        or point_batch_norm in target_batches
+                    )
+                    if target_tables:
+                        same_table = norm_entity("tables", point.get("table_id", "")) in target_tables
+                        acc.check(
+                            same_table or (bool(point_batch_norm) and batch_ok),
+                            "SHAM_COUNTEREVIDENCE",
+                            "counterevidence table mismatch",
+                            path=epath,
+                        )
+                    if target_batches and point_batch_norm:
+                        acc.check(
+                            batch_ok,
+                            "SHAM_COUNTEREVIDENCE",
+                            "counterevidence batch mismatch",
+                            path=epath,
+                        )
             else:
-                cite(w, ev)
+                for cerr in cite_errors(w, ev, tables_by_id=tables_by_id, ev_map=ev_map):
+                    acc.add("EVIDENCE_CITE_ERROR", cerr, path=epath, fix_hint="Provide exact non-reference anchor(s) and verbatim substring(s).")
+                if is_support:
+                    for anchor in _evidence_anchors(ev):
+                        cell = _CELL_ANCHOR_RX.fullmatch(str(anchor))
+                        if cell:
+                            tid_norm = norm_entity("tables", cell[1])
+                            if target_tables and tid_norm not in target_tables:
+                                add_cross(
+                                    f"table-cell anchor {cell[1]} is outside target tables",
+                                    epath,
+                                )
+                            table = tables_by_id.get(cell[1].upper()) or tables_by_norm.get(tid_norm)
+                            if table:
+                                ridx = int(cell[2]) - table["first_row"]
+                                if 0 <= ridx < len(table["rows"]):
+                                    row = table["rows"][ridx]
+                                    for column in table["columns"]:
+                                        if not _BATCH_COL_RX.search(str(column)):
+                                            continue
+                                        row_batch = str(row.get(column, "")).strip()
+                                        if not row_batch:
+                                            continue
+                                        rb_norm = norm_entity("batches", row_batch)
+                                        if target_batches and rb_norm not in target_batches:
+                                            add_cross(
+                                                f"table-cell row batch {row_batch} conflicts with target batch",
+                                                epath,
+                                            )
+                                        if hyp_batches and rb_norm not in hyp_batches:
+                                            add_cross(
+                                                f"table-cell row batch {row_batch} conflicts with hypothesis batch",
+                                                epath,
+                                            )
+                        else:
+                            bound = _anchor_entity_sets(ev, anchor, ei, ev_map)
+                            ev_batches = bound["batches"]
+                            ev_tables = bound["tables"]
+                            expected_batches = hyp_batches or target_batches
+                            quote = _quote_for_anchor(ev, anchor, _evidence_anchors(ev))
+                            _, quote_norm = normalized_mentions(quote or "")
+                            checked_batches = ev_batches if hyp_batches else quote_norm["batches"]
+                            if checked_batches and expected_batches and not (checked_batches & expected_batches):
+                                add_cross(
+                                    f"text anchor {anchor} batch conflicts with hypothesis/target batch",
+                                    epath,
+                                )
+                            if ev_tables:
+                                expected_tables = hyp_tables or target_tables
+                                if expected_tables and not (ev_tables & expected_tables):
+                                    add_cross(
+                                        f"text anchor {anchor} table conflicts with hypothesis/target table",
+                                        epath,
+                                    )
         scope = as_dict(h.get("dimensions"))
-        require(
+        acc.check(
             all(
                 all(anomalies[x]["dimensions"].get(k) == v for k, v in scope.items())
-                for x in target
+                for x in target if x in anomalies
             ),
+            "DIMENSION_MISMATCH",
             "dimension mismatch",
+            path=hpath + ".dimensions",
         )
         whole = h.get("scope") == "batch" or re.search(
-            "(?i)整批|全局|全批|whole batch|batch.wide|global failure", h["hypothesis"]
+            "(?i)整批|全局|全批|whole batch|batch.wide|global failure", as_str(h.get("hypothesis"))
         )
         conflicts = []
         for x in target:
+            if x not in anomalies:
+                continue
             r = anomalies[x]
             d = r["dimensions"]
-            for b in f["baseline_noise_assessment"]:
-                z = b["dimensions"]
-                if (
-                    b["control"]
-                    and b["status"] == "normal_baseline_fluctuation"
-                    and r["table_id"] == b["table_id"]
-                    and r["metric"] == b["metric"]
-                    and d.get("batch") == z.get("batch")
-                    and d.get("channel") != z.get("channel")
-                    and b["x"] == r["x"]
-                ):
+            for b in normal_controls.get(
+                (r["table_id"], r["metric"], d.get("batch"), r["x"]), ()
+            ):
+                if d.get("channel") != b["dimensions"].get("channel"):
                     conflicts.append(b["point_id"])
         if whole and conflicts:
-            require(
-                any(ev.get("point_id") in conflicts for ev in counter),
+            acc.check(
+                any(isinstance(ev, dict) and ev.get("point_id") in conflicts for ev in counter),
+                "BATCH_COUNTEREXAMPLE_OMITTED",
                 "batch counterexample omitted",
+                path=hpath + ".excluding_or_counter_evidence",
+                fix_hint=f"Add counterevidence point_id from same-batch normal control(s): {conflicts[:5]}",
             )
-        h.update(
-            element_refs=refs,
-            correlation_not_causation_risk="相关不等于因果，尚需独立对照验证",
-            evidence_score=len({dump(e) for e in sup})
-            - 2 * bool(whole and conflicts)
-            - sum("gap" in e for e in counter),
-            deviations=[anomalies[x]["deviation"] for x in target],
-        )
-    require(covered == set(anomalies), "unreviewed anomalies")
+        if not acc.has_errors:
+            h.update(
+                element_refs=refs,
+                correlation_not_causation_risk="相关不等于因果，尚需独立对照验证",
+                evidence_score=len({dump(e) for e in sup})
+                - 2 * bool(whole and conflicts)
+                - sum("gap" in e for e in counter),
+                deviations=[anomalies[x]["deviation"] for x in target],
+            )
+    acc.check(covered == set(anomalies), "UNREVIEWED_ANOMALIES", "unreviewed anomalies: " + ", ".join(sorted(set(anomalies) - covered)), path="$.causal_hypotheses")
+    acc.raise_if_errors()
     causes.sort(key=lambda h: (-h["evidence_score"], h["id"]))
     for i, h in enumerate(causes, 1):
         h["evidence_strength_rank"] = i
@@ -139,27 +380,38 @@ def verify(w, inv, f, plan, review=None):
         loc = s["target_location"]
         aid = s["target_asset_id"]
         asset = next((x for x in inv["assets"] if x["asset_id"] == aid), None)
+        asset_tables = [t for t in inv.get("tables", []) if t.get("asset_id") == aid]
+        dim_names = set()
+        try:
+            dim_names.update(as_dict(load(w / "analysis_plan_lock.json").get("dimension_cols")))
+        except (ValueError, OSError, KeyError):
+            pass
+        loc_l = as_str(loc).lower()
+        has_anchor = any(a in loc for a in chunk_anchors.get(aid, ()))
+        has_table_and_column = any(
+            any(
+                marker and str(marker).lower() in loc_l
+                for marker in (t.get("table_id"), t.get("sheet"), t.get("sheet_name"))
+            )
+            and any(
+                column and str(column).lower() in loc_l
+                for column in list(t.get("columns") or []) + list(dim_names)
+            )
+            for t in asset_tables
+        )
+        instr = as_str(s["execution_instruction"]).strip()
+        criteria = as_str(s["expected_pass_criteria"])
         require(
             asset
             and len(loc) >= 3
-            and (
-                any(
-                    t["asset_id"] == aid and any(c in loc for c in t["columns"])
-                    for t in inv["tables"]
-                )
-                or any(
-                    b["anchor"] in loc
-                    and b["anchor"].startswith(aid + ":")
-                    and not b["in_references"]
-                    for b in lines(w / "context_chunks.jsonl")
-                )
-            ),
+            and (has_anchor or has_table_and_column),
             "unverified target location",
         )
         require(
-            len(s["execution_instruction"]) >= 6
-            and not re.search(RULE["vague"], s["execution_instruction"], re.I)
-            and re.search(r"\d", s["expected_pass_criteria"]),
+            len(instr) >= 6
+            and not re.search(RULE["vague"], instr, re.I)
+            and not _VAGUE_TREND_RX.fullmatch(instr)
+            and bool(_QUANT_PASS_RX.search(criteria)),
             "vague verification",
         )
     for s in follow:
@@ -349,6 +601,28 @@ def charts(w, o, f, generate=False):
     diff = math.dist(a, b)
     grey = abs(a[0] - b[0])
     require(diff > 25 and grey > 20, "contrast")
+    if not generate:
+        s03_path = w / "checkpoints/S03_verify.json"
+        viz_path = w / "viz_audit.json"
+        if s03_path.exists() and viz_path.exists():
+            try:
+                s03 = load(s03_path)
+                viz = load(viz_path)
+            except (ValueError, OSError):
+                s03 = None
+            if (
+                s03
+                and s03.get("f") == digest(f)
+                and s03.get("viz_audit") == digest(viz)
+                and s03.get("chart_shas")
+            ):
+                for kind, expected_sha in s03["chart_shas"].items():
+                    for root in (w, o):
+                        require(
+                            sha(root / "charts" / (kind + ".svg")) == expected_sha,
+                            "chart mismatch",
+                        )
+                return viz
     err = 0
     count = 0
     for kind in ("trend_inflection_and_plateau", "multidim_anomaly_control_chart"):
@@ -372,17 +646,21 @@ def charts(w, o, f, generate=False):
     return result
 
 
-def replay_code(w, inv, p, f):
+def replay_code(w, inv, p, f, f_digest=None):
     paths = [
         "scripts/" + s + ".py" for s in ("common", "exp_stats_math", "trend_and_anomaly_engine")
+    ] + [
+        "scripts/harness_core/" + n
+        for n in ("__init__.py", "bootstrap_skeleton.py", "bounded_io.py", "common_schema.py", "error_accumulator.py", "skill_runner.py")
     ] + [
         "config/analysis_and_anomaly_rules.yaml",
         "config/audit_and_contract_rules.yaml",
         "schemas/analysis_plan.schema.json",
+        "schemas/result_fallback.schema.json",
     ]
     pack = {k: (ROOT / k).read_text() for k in paths}
     inputs = {k: inv[k] for k in ("tables", "elements", "trace_cohorts", "ambiguities_retained")}
-    pack["data"] = dump([inputs, p, digest(strip_private_raw_fields(f))])
+    pack["data"] = dump([inputs, p, f_digest or digest(f)])
     blob = base64.b64encode(zlib.compress(dump(pack).encode())).decode()
     return (
         """# Run with python3 -B. Original workflow roots "$S" "$I" "$W" "$O" are unnecessary.
@@ -396,23 +674,24 @@ with tempfile.TemporaryDirectory() as tmp:
  inv,p,expected=json.loads(files.pop('data'))
  for k,text in files.items():
   path=root/k
-  path.parent.mkdir(exist_ok=True)
+  path.parent.mkdir(parents=True,exist_ok=True)
   os.chmod(path.parent,0o755)
   t=path.with_suffix('.tmp')
   t.write_text(text,encoding='utf8')
   os.chmod(t,0o644)
   os.replace(t,path)
  sys.path.insert(0,str(root/'scripts'))
- from trend_and_anomaly_engine import compute,digest,strip_private_raw_fields
- actual=digest(strip_private_raw_fields(compute(inv,p)[0]))
+ from trend_and_anomaly_engine import compute,digest
+ actual=digest(compute(inv,p)[0])
  if actual!=expected:raise SystemExit('replay mismatch')
  print(actual)
 """
     )
 
 
-def replay(w, o, inv, p, f, generate=False):
-    code = replay_code(w, inv, p, f)
+def replay(w, o, inv, p, f, generate=False, f_digest=None):
+    expected = f_digest or digest(f)
+    code = replay_code(w, inv, p, f, f_digest=expected)
     path = o / "repro_exp_analysis.py"
     if generate:
         write(path, code)
@@ -421,17 +700,24 @@ def replay(w, o, inv, p, f, generate=False):
         [sys.executable, "-I", "-B", str(path)], capture_output=True, timeout=120
     )
     require(
-        result.returncode == 0 and result.stdout.decode().strip() == digest(f),
+        result.returncode == 0 and result.stdout.decode().strip() == expected,
         "replay mismatch " + result.stderr.decode()[-150:],
     )
-    return digest(f)
+    return expected
 
 
-def rollback(w, inv):
+def rollback(w, inv, inv_digest=None):
     root = absolute(load(w / "roots.json")["I"])
     errors = []
     actual = {str(x.relative_to(root)) for x in files(root, inv["exclude"], errors)}
     require(actual == {a["source"] for a in inv["assets"]}, "input file set changed")
+    s00_path = w / "checkpoints/S00_inventory.json"
+    fast = False
+    if s00_path.exists():
+        try:
+            fast = (inv_digest or digest(inv)) == load(s00_path).get("sha256")
+        except (ValueError, OSError):
+            fast = False
     with tempfile.TemporaryDirectory() as tmp:
         for a in inv["assets"]:
             if not a.get("snapshot"):
@@ -439,6 +725,9 @@ def rollback(w, inv):
                 continue
             src = safe_boundary(root, a["source"])
             snap = safe_boundary(w, a["snapshot"])
+            if fast:
+                require(sha(src) == sha(snap) == a["sha256"], "input changed")
+                continue
             dst = safe_boundary(Path(tmp).resolve(), a["source"])
             write(dst, readable(snap).read_bytes())
             require(sha(src) == sha(dst) == a["sha256"], "input changed")
@@ -473,8 +762,28 @@ def main(a):
     write(w / "cause_lock.json", [plan, review])
     write(w / CAUSE, result)
     charts(w, o, f, True)
-    fp = replay(w, o, inv, load(w / "analysis_plan_lock.json"), f, True)
-    trace(w, "verify_causes", result=digest(result), fp=fp)
+    fd = digest(f)
+    fp = replay(w, o, inv, load(w / "analysis_plan_lock.json"), f, True, f_digest=fd)
+    di = digest(inv)
+    rh = digest(result)
+    lock_d = digest([plan, review])
+    chart_shas = {
+        kind: sha(o / "charts" / (kind + ".svg"))
+        for kind in ("trend_inflection_and_plateau", "multidim_anomaly_control_chart")
+    }
+    write(
+        w / "checkpoints/S03_verify.json",
+        dict(
+            inv=di,
+            f=fd,
+            lock=lock_d,
+            result=rh,
+            viz_audit=digest(load(w / "viz_audit.json")),
+            chart_shas=chart_shas,
+            repro_sha=sha(o / "repro_exp_analysis.py"),
+        ),
+    )
+    trace(w, "verify_causes", result=rh, fp=fp)
     return dict(fingerprint=fp, replay_mismatches=0)
 
 

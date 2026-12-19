@@ -11,6 +11,31 @@ from contextlib import contextmanager
 
 ROOT = Path(__file__).resolve().parents[1]
 
+import harness_core.common_schema as _hc_schema
+from harness_core.bootstrap_skeleton import (
+    bootstrap_outputs,
+    emit_skeletons,
+    has_placeholder_guard,
+    overclaim_guard,
+    scaffold_draft,
+)
+from harness_core.bounded_io import (
+    BRIEF_MAX_CHARS,
+    BRIEF_MAX_TOKENS,
+    HARD_MAX_CHARS,
+    canon_dump,
+    compile_final_reply_brief,
+    estimate_tokens,
+    md_bullets,
+    md_table,
+    paginate_items,
+    read_records,
+    separate,
+    write_json_records,
+)
+from harness_core.error_accumulator import AccumulatedValidationError, ErrorAccumulator
+from harness_core.skill_runner import STEPS as HC_STEPS, StateManager
+
 
 def as_dict(v):
     return v if isinstance(v, dict) else {}
@@ -24,10 +49,13 @@ def as_str(v):
     return v if isinstance(v, str) else ""
 
 
+_DUMP_ENCODER = json.JSONEncoder(
+    ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":")
+)
+
+
 def dump(v):
-    return json.dumps(
-        v, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":")
-    )
+    return _DUMP_ENCODER.encode(v)
 
 
 def digest(v):
@@ -98,8 +126,44 @@ def load(p):
     return json.loads(readable(p).read_text("utf-8-sig"))
 
 
+_LINES_CACHE = {}
+_EVIDENCE_CACHE = {}
+
+
+def _cache_key(p):
+    rp = Path(p).resolve()
+    st = rp.stat()
+    return (str(rp), st.st_mtime_ns, st.st_size)
+
+
+def _invalidate_cache(p):
+    rp = str(Path(p).resolve())
+    for cache in (_LINES_CACHE, _EVIDENCE_CACHE):
+        for key in [k for k in cache if k[0] == rp]:
+            del cache[key]
+
+
 def lines(p):
-    return [json.loads(l) for l in readable(p).read_text().splitlines() if l]
+    rp = readable(p)
+    key = _cache_key(rp)
+    if key in _LINES_CACHE:
+        return _LINES_CACHE[key]
+    text = rp.read_text("utf-8-sig").strip()
+    if not text:
+        result = []
+    else:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                result = parsed
+            elif isinstance(parsed, dict) and isinstance(parsed.get("records"), list):
+                result = parsed["records"]
+            else:
+                result = [parsed]
+        except json.JSONDecodeError:
+            result = [json.loads(l) for l in text.splitlines() if l.strip()]
+    _LINES_CACHE[key] = result
+    return result
 
 
 def chmod(p, m):
@@ -129,6 +193,7 @@ def atomic(p):
         yield Path(tmp)
         os.chmod(tmp, 0o644)
         os.replace(tmp, p)
+        _invalidate_cache(p)
     finally:
         Path(tmp).unlink(missing_ok=True)
 
@@ -142,7 +207,52 @@ def write(p, v):
 
 
 def write_lines(p, rows):
-    write(p, "".join(dump(x) + "\n" for x in rows))
+    rows_list = list(rows)
+    if Path(p).suffix.lower() == ".json":
+        write(p, rows_list)
+    else:
+        write(p, "".join(dump(x) + "\n" for x in rows_list))
+
+
+def chunks_path(w):
+    p_json = Path(w) / "context_chunks.json"
+    if p_json.exists():
+        return p_json
+    p_jsonl = Path(w) / "context_chunks.jsonl"
+    if p_jsonl.exists():
+        return p_jsonl
+    return p_json
+
+
+def trace_path(w):
+    p_json = Path(w) / "tool_trace.json"
+    if p_json.exists():
+        return p_json
+    p_jsonl = Path(w) / "tool_trace.jsonl"
+    if p_jsonl.exists():
+        return p_jsonl
+    return p_json
+
+
+def read_trace(w):
+    p = trace_path(w)
+    return lines(p) if p.exists() else []
+
+
+def evidence_map(w):
+    p = chunks_path(w)
+    if not p.exists():
+        return {}
+    key = _cache_key(readable(p))
+    if key in _EVIDENCE_CACHE:
+        return _EVIDENCE_CACHE[key]
+    result = {
+        c["anchor"]: c
+        for c in lines(p)
+        if not c.get("in_references") and c.get("version") != "superseded"
+    }
+    _EVIDENCE_CACHE[key] = result
+    return result
 
 
 BODY_HEADING = re.compile(
@@ -856,27 +966,9 @@ def extract_pdf(path, stdlib_only=False):
     )
 
 
-WRAPS = (
-    "schema",
-    "json_schema",
-    "output_schema",
-    "result_schema",
-    "result_json",
-    "response_schema",
-    "result_json_schema",
-)
-TYPES = {
-    "object": dict,
-    "array": list,
-    "string": str,
-    "boolean": bool,
-    "integer": int,
-    "number": (int, float),
-    "null": type(None),
-}
-KEYS = set(
-    "type properties required enum const nullable anyOf oneOf allOf items additionalProperties $schema $defs definitions $ref pattern minimum maximum minItems maxItems minLength maxLength title default description examples format".split()
-)
+WRAPS = _hc_schema.WRAPS
+TYPES = _hc_schema.TYPES
+KEYS = _hc_schema.KEYS
 
 
 def xlsx(path):
@@ -1025,269 +1117,19 @@ sanitize_work_raw = strip_private_raw_fields
 
 
 def contract(case):
-    v = case.get("output_contract")
-    notes = []
-    for _ in range(16):
-        if isinstance(v, str):
-            try:
-                v = json.loads(v)
-            except ValueError:
-                break
-        if not isinstance(v, dict) or not v:
-            break
-        inner = None
-        for k in WRAPS:
-            x = v.get(k)
-            if isinstance(x, str) and x.lstrip().startswith("{"):
-                try:
-                    x = json.loads(x)
-                except ValueError:
-                    continue
-            if isinstance(x, dict) and set(x) & (
-                (KEYS - {"title", "description", "default", "examples", "format"}) | set(WRAPS)
-            ):
-                inner = x
-                break
-        if inner is not None:
-            inner = dict(inner)
-            for key in ("$defs", "definitions"):
-                if key in v:
-                    inner[key] = {**as_dict(v[key]), **as_dict(inner.get(key))}
-            v = inner
-            continue
-        if set(v) == {"result_json"} and v["result_json"] == "result.json":
-            break
-        if (
-            "properties" in v
-            or "$ref" in v
-            or v.get("type") == "object"
-            or "anyOf" in v
-            or "oneOf" in v
-            or "additionalProperties" in v
-            or "allOf" in v
-        ):
-            if "text_spec" in v:
-                notes.append("text_spec: review original instructions")
-            return v, notes
-        props = {k: {"type": t} for k, t in v.items() if isinstance(t, str) and t in TYPES}
-        if props:
-            return (
-                dict(type="object", properties=props, required=as_list(v.get("required"))),
-                notes,
-            )
-        break
-    if v:
-        notes.append("text_spec: review original instructions")
-    return load(ROOT / "schemas/result_fallback.schema.json"), notes
-
-
-def deref(s, root):
-    seen = set()
-    while isinstance(s, dict) and "$ref" in s:
-        ref = s["$ref"]
-        require(ref.startswith("#/") and ref not in seen, "unsupported reference")
-        seen.add(ref)
-        item = root
-        for k in ref[2:].split("/"):
-            token = k.replace("~1", "/").replace("~0", "~")
-            item = item[int(token)] if isinstance(item, list) else item[token]
-        siblings = {k: v for k, v in s.items() if k != "$ref"}
-        # A reference and its sibling constraints apply independently.
-        if siblings:
-            siblings["allOf"] = [item, *siblings.get("allOf", [])]
-            return siblings
-        s = item
-    return s
-
-
-def validate_against_contract(value, schema, notes=None, *, root_schema=None):
-    root = schema if root_schema is None else root_schema
-
-    def validate(v, s, path):
-        s = deref(s, root)
-        if isinstance(s, bool):
-            return [] if s else [path + " prohibited"]
-        if notes is not None:
-            for k in sorted(set(s) - KEYS):
-                if "annotation " + k not in notes:
-                    notes.append("annotation " + k)
-        if v is None and s.get("nullable"):
-            return []
-        errors = []
-        for key in ("anyOf", "oneOf", "allOf"):
-            if key in s:
-                xs = [not validate(v, b, path) for b in s[key]]
-                if not dict(anyOf=any(xs), oneOf=sum(xs) == 1, allOf=all(xs))[key]:
-                    errors.append(path + " " + key)
-        if "enum" in s and v not in s["enum"] or "const" in s and v != s["const"]:
-            errors.append(path + " enum/const")
-        ty = s.get("type")
-        if ty and not any(
-            t in TYPES
-            and isinstance(v, TYPES[t])
-            and not (isinstance(v, bool) and t in ("number", "integer"))
-            for t in (ty if isinstance(ty, list) else [ty])
-        ):
-            return errors + [path + " type"]
-        if isinstance(v, dict):
-            props = as_dict(s.get("properties"))
-            errors.extend(
-                path + "." + k + " required" for k in as_list(s.get("required")) if k not in v
-            )
-            for k, x in v.items():
-                child = props[k] if k in props else s.get("additionalProperties", True)
-                if child is not True:
-                    errors += validate(x, child, path + "." + k)
-        elif isinstance(v, list) and "items" in s:
-            for i, x in enumerate(v):
-                errors += validate(x, s["items"], path + f"[{i}]")
-        if isinstance(v, str) and s.get("pattern") and not re.search(s["pattern"], v):
-            errors.append(path + " pattern")
-        if isinstance(v, (str, list, int, float)):
-            n = len(v) if isinstance(v, (str, list)) else v
-            low, high = (
-                ("minLength", "maxLength")
-                if isinstance(v, str)
-                else (("minItems", "maxItems") if isinstance(v, list) else ("minimum", "maximum"))
-            )
-            if (isinstance(s.get(low), (int, float)) and n < s[low]) or (
-                isinstance(s.get(high), (int, float)) and n > s[high]
-            ):
-                errors.append(path + " bounds")
-        return errors
-
-    return validate(value, schema, "$")
-
-
-def schema_choices(spec, root):
-    """Yield groups of simultaneous constraints at a single instance location."""
-    node = as_dict(deref(spec, root))
-    groups = [[node]]
-    for sub in node.get("allOf", []):
-        groups = [a + b for a in groups for b in schema_choices(sub, root)]
-    for key in ("anyOf", "oneOf"):
-        if key in node:
-            groups = [
-                a + b for a in groups for sub in node[key] for b in schema_choices(sub, root)
-            ]
-    return groups
-
-
-def prune_closed(value, subschema, root_schema):
-    """Project a copy. A closed object restricts keys only at its own level."""
-    if not isinstance(value, (dict, list)):
-        return value
-
-    def child(v, specs):
-        specs = [s for s in specs if isinstance(s, dict) and s]
-        if not specs:
-            return v
-        spec = specs[0] if len(specs) == 1 else {"allOf": specs}
-        return prune_closed(v, spec, root_schema)
-
-    def project_group(group):
-        if isinstance(value, list):
-            items = [s.get("items") for s in group]
-            return [child(x, items) for x in value]
-        result = {}
-        for key, x in value.items():
-            specs = [
-                s.get("properties", {}).get(key, s.get("additionalProperties", True))
-                for s in group
-            ]
-            if any(
-                s.get("additionalProperties") is False and key not in s.get("properties", {})
-                for s in group
-            ):
-                continue
-            result[key] = child(x, specs)
-        return result
-
-    def retained(x):
-        if isinstance(x, dict):
-            return len(x) + sum(map(retained, x.values()))
-        if isinstance(x, list):
-            return sum(map(retained, x))
-        return 0
-
-    groups = schema_choices(subschema, root_schema)
-    if len(groups) <= 1:
-        return project_group(groups[0]) if groups else value
-
-    # Check the whole union (including oneOf exclusivity) before preferring
-    # the projection that retains the most fields.
-    def rank(candidate):
-        errors = validate_against_contract(candidate, subschema, root_schema=root_schema)
-        return -len(errors), retained(candidate)
-
-    return max(map(project_group, groups), key=rank)
-
-
-def property_specs(schema, name):
-    for group in schema_choices(schema, schema):
-        if any(
-            s.get("additionalProperties") is False and name not in s.get("properties", {})
-            for s in group
-        ):
-            continue
-        yield {"allOf": [s["properties"][name] for s in group if name in s.get("properties", {})]}
-
-
-def status_of(schema, success):
-    specs = list(property_specs(schema, "status"))
-    if not specs:
-        return None
-    words = (
-        (
-            "complete",
-            "completed",
-            "ok",
-            "success",
-            "succeeded",
-            "passed",
-            "done",
-            "完成",
-            "已完成",
-        )
-        if success
-        else (
-            "partial",
-            "incomplete",
-            "partial_success",
-            "in_progress",
-            "degraded",
-            "needs_review",
-            "warning",
-            "failed",
-            "部分完成",
-            "未完成",
-        )
+    return _hc_schema.discover_output_contract(
+        case, fallback_schema=load(ROOT / "schemas/result_fallback.schema.json")
     )
-    for spec in specs:
-        for group in schema_choices(spec, schema):
-            for s in group:
-                for x in [*as_list(s.get("enum")), s.get("const")]:
-                    if str(x).lower() in words and not validate_against_contract(
-                        x, spec, root_schema=schema
-                    ):
-                        return x
-    return words[0]
 
 
-def with_status(obj, schema, success):
-    result = dict(obj)
-    state = status_of(schema, success)
-    if state is not None:
-        result["status"] = state
-    return result
-
-
-def downgrade(obj, schema, errors):
-    result = with_status(obj, schema, False)
-    for k in ("uncertainty", "change_records"):
-        if isinstance(result.get(k), list):
-            result[k] = result[k] + ["blocking_issues " + str(e)[:250] for e in errors[:20]]
-    return prune_closed(result, schema, schema)
+deref = _hc_schema.deref
+validate_against_contract = _hc_schema.validate_against_contract
+schema_choices = _hc_schema.schema_choices
+prune_closed = _hc_schema.prune_closed
+property_specs = _hc_schema.property_specs
+status_of = _hc_schema.status_of
+with_status = _hc_schema.with_status
+downgrade = _hc_schema.downgrade
 
 
 RULE = load(ROOT / "config/analysis_and_anomaly_rules.yaml")
@@ -1374,16 +1216,14 @@ def trace(w, name, **details):
                     else "REDACTED"
                 )
             )
-    f = w / "tool_trace.jsonl"
-    write_lines(
-        f,
-        (lines(f) if f.exists() else [])
-        + [dict(tool=name, replay_cmd=" ".join(args), **details)],
-    )
+    f = Path(w) / "tool_trace.json"
+    existing = read_trace(w)
+    write(f, existing + [dict(tool=name, replay_cmd=" ".join(args), **details)])
 
 
 def cli(p, fn):
     a = p.parse_args()
+    w = None
     try:
         w = a.work = absolute(a.work)
         if hasattr(a, "input"):
@@ -1409,31 +1249,110 @@ def cli(p, fn):
         result = fn(a)
         if result is not None:
             print(dump(result)[:1500])
+    except AccumulatedValidationError as e:
+        acc = e.accumulator
+        print(acc.to_bounded_text(3200), file=sys.stderr)
+        if w is not None and w in _batch_roots:
+            write(w / "blocking_issues.json", acc.blocking_issues())
+            write(w / f"{acc.stage}_errors.json", acc.to_dict())
+        sys.exit(2)
     except Exception as e:
         err = str(e)[:400] or type(e).__name__
         print(dump(dict(blocking_issues=[err])), file=sys.stderr)
-        if w in _batch_roots:
+        if w is not None and w in _batch_roots:
             write(w / "blocking_issues.json", [err])
         sys.exit(2)
 
 
-def cite(w, ev):
-    require(isinstance(ev, dict) and set(ev) == {"anchor", "quote"}, "evidence format")
-    anchor = ev["anchor"]
-    cell = re.fullmatch(r"(T\d+):r(\d+):(.+)", anchor)
+def _anchor_text(w, anchor, tables_by_id, ev_map):
+    cell = re.fullmatch(r"(T\d+):r(\d+):(.+)", as_str(anchor))
     if cell:
-        table = next(
-            t for t in load(w / "exp_inventory.json")["tables"] if t["table_id"] == cell[1]
-        )
+        table = tables_by_id.get(cell[1])
+        if not table:
+            return None, "unknown table " + str(anchor)
         i = int(cell[2]) - table["first_row"]
-        require(
-            0 <= i < len(table["rows"]) and quote_in_text(ev["quote"], table["rows"][i][cell[3]]),
-            "invalid cell quote",
-        )
-        return anchor
-    chunk = next((x for x in lines(w / "context_chunks.jsonl") if x["anchor"] == anchor), {})
-    require(
-        chunk and not chunk["in_references"] and quote_in_text(ev["quote"], chunk["text"]),
-        "invalid quote " + anchor,
-    )
-    return anchor
+        if not (0 <= i < len(table["rows"])) or cell[3] not in table["rows"][i]:
+            return None, "invalid cell " + str(anchor)
+        return table["rows"][i][cell[3]], None
+    chunk = ev_map.get(anchor)
+    if not chunk:
+        return None, "missing or excluded anchor " + str(anchor)
+    return chunk.get("text", ""), None
+
+
+def cite_errors(w, ev, *, tables_by_id=None, ev_map=None):
+    """Non-guilt-by-association multi-citation alignment across table cells and text chunks."""
+    allowed_keys = {"anchor", "source_anchor", "quote", "anchors", "quotes", "anchor_quotes"}
+    if not isinstance(ev, dict) or not ev or not (set(ev) <= allowed_keys):
+        return ["evidence format"]
+    if tables_by_id is None:
+        inv_p = Path(w) / "exp_inventory.json"
+        tables_by_id = {t["table_id"]: t for t in load(inv_p).get("tables", [])} if inv_p.is_file() else {}
+    if ev_map is None:
+        ev_map = evidence_map(w)
+
+    errs = []
+    primary = ev.get("anchor") or ev.get("source_anchor")
+    extra_anchors = [a for a in as_list(ev.get("anchors")) if a and a != primary]
+    anchor_quotes = ev.get("anchor_quotes")
+    quotes_list = ev.get("quotes")
+
+    if isinstance(anchor_quotes, dict) and anchor_quotes:
+        if primary:
+            _, perr = _anchor_text(w, primary, tables_by_id, ev_map)
+            if perr:
+                errs.append(perr)
+        for a in extra_anchors:
+            _, aerr = _anchor_text(w, a, tables_by_id, ev_map)
+            if aerr:
+                errs.append(aerr)
+        for a, q in anchor_quotes.items():
+            txt, aerr = _anchor_text(w, a, tables_by_id, ev_map)
+            if aerr:
+                errs.append("anchor_quotes " + aerr)
+            elif not quote_in_text(q, txt):
+                errs.append("quote mismatch for anchor " + str(a))
+        if primary and ev.get("quote") and primary not in anchor_quotes:
+            txt, aerr = _anchor_text(w, primary, tables_by_id, ev_map)
+            if not aerr and not quote_in_text(ev["quote"], txt):
+                errs.append("quote mismatch for primary anchor " + str(primary))
+        return errs
+
+    if not primary:
+        return ["evidence format"]
+
+    all_anchors = [primary, *extra_anchors]
+    anchor_texts = {}
+    for a in all_anchors:
+        txt, aerr = _anchor_text(w, a, tables_by_id, ev_map)
+        if aerr:
+            errs.append(aerr)
+        else:
+            anchor_texts[a] = txt
+
+    if isinstance(quotes_list, list) and quotes_list:
+        for idx, q in enumerate(quotes_list):
+            target = all_anchors[idx] if idx < len(all_anchors) else primary
+            if target in anchor_texts and not quote_in_text(q, anchor_texts[target]):
+                errs.append(f"quote[{idx}] mismatch for anchor {target}")
+    else:
+        q = ev.get("quote", "")
+        if not as_str(q):
+            errs.append("evidence format")
+        elif " || " in q and len(all_anchors) > 1:
+            segs = [s.strip() for s in q.split(" || ") if s.strip()]
+            if not segs:
+                errs.append("evidence format")
+            for seg in segs:
+                if not any(quote_in_text(seg, anchor_texts[a]) for a in all_anchors if a in anchor_texts):
+                    errs.append("multi-citation segment ungrounded: " + seg[:80])
+        elif primary in anchor_texts:
+            if not quote_in_text(q, anchor_texts[primary]):
+                errs.append("invalid quote " + str(primary))
+    return errs
+
+
+def cite(w, ev):
+    errs = cite_errors(w, ev)
+    require(not errs, "; ".join(errs[:3]))
+    return ev.get("anchor") or ev.get("source_anchor")
