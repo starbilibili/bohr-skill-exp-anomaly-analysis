@@ -88,9 +88,16 @@ def _merge_stage_errors(work: Path, acc: ErrorAccumulator, filename: str) -> Non
 
 
 def _run_script(ctx, name: str, argv: list, acc: ErrorAccumulator, err_file: str | None = None):
+    clear_err = bool(err_file and err_file.endswith("_errors.json"))
+    if clear_err:
+        (ctx["w"] / err_file).unlink(missing_ok=True)
+    (ctx["w"] / "blocking_issues.json").unlink(missing_ok=True)
     cmd = [sys.executable, "-B", str(SCRIPTS / (name + ".py")), *map(str, argv)]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-    if proc.returncode != 0:
+    if proc.returncode == 0:
+        if clear_err:
+            (ctx["w"] / err_file).unlink(missing_ok=True)
+    else:
         if err_file and (ctx["w"] / err_file).is_file():
             _merge_stage_errors(ctx["w"], acc, err_file)
         if not acc.has_errors:
@@ -328,6 +335,16 @@ def _build_skeletons(ctx: dict) -> dict:
 
     hints = {
         "case_id": inv.get("case_id"),
+        "workflow": {
+            "1_plan": "Copy/edit pre-filled analysis_plan_skeleton.json -> $W/analysis_plan.json; run plan (also refreshes causal_plan_skeleton.json).",
+            "2_execute": "Edit post-plan causal_plan_skeleton.json -> $W/causal_and_followup_plan.json; run execute (also refreshes payload_template.json).",
+            "3_finish": "Edit payload_template.json -> $W/reconcile_payload.json (copy ambiguities_retained verbatim); run reconcile -> compile -> audit.",
+        },
+        "schema_rules": {
+            "analysis_plan_skeleton_valid": True,
+            "control_ref": "ONLY inside trend_windows[*].control_ref (NEVER at root or directly under table_options.<tid>; additionalProperties=false).",
+            "cleaning_rules": "Keys {deduplicate, missing, filter} only; keep Na/0 out of missing; filter is {exact_col: keep_val} (never filter.exclude_missing).",
+        },
         "tables": [
             {
                 "table_id": t.get("table_id"),
@@ -336,6 +353,9 @@ def _build_skeletons(ctx: dict) -> dict:
                 "sheet": t.get("sheet"),
                 "n": t.get("n"),
                 "columns": t.get("columns", []),
+                "has_controls": bool(
+                    (table_options.get(t.get("table_id"), {}).get("controls") if t.get("table_id") in table_options else all_controls)
+                ),
                 "sodium_na_cols": [c for c, pr in (t.get("profiles") or {}).items() if pr.get("sodium")],
                 "mixed_unit_cols": [c for c, pr in (t.get("profiles") or {}).items() if re.search(r"unit|单位", c, re.I) and len(pr.get("levels") or []) > 1],
             }
@@ -399,10 +419,28 @@ def _build_causal_skeleton(work: Path, inv: dict) -> dict:
         a_ids = [a["anomaly_id"] for a in anomalies]
         sup_ev = [{"point_id": a["point_id"]} for a in anomalies]
         cnt_ev = [{"gap": "缺少独立设备校准日志，尚待复核对照通道"}]
+        t_tables = {a.get("table_id") for a in anomalies if a.get("table_id")}
+        t_batches = {(a.get("dimensions") or {}).get("batch") for a in anomalies if (a.get("dimensions") or {}).get("batch")}
+        a0_dims = a0.get("dimensions") or {}
+        best_ctrl = None
         for b in frozen.get("baseline_noise_assessment") or []:
-            if b.get("control") and b.get("status") == "normal_baseline_fluctuation":
-                cnt_ev.append({"point_id": b["point_id"]})
-                break
+            if not (b.get("control") and b.get("status") == "normal_baseline_fluctuation"):
+                continue
+            b_tid = b.get("table_id")
+            b_dims = b.get("dimensions") or {}
+            b_batch = b_dims.get("batch")
+            if t_tables and b_tid and b_tid not in t_tables:
+                continue
+            if t_batches and b_batch and b_batch not in t_batches:
+                continue
+            if best_ctrl is None:
+                best_ctrl = b["point_id"]
+            if b_batch == a0_dims.get("batch") and b_dims.get("channel") != a0_dims.get("channel"):
+                best_ctrl = b["point_id"]
+                if b.get("x") == a0.get("x"):
+                    break
+        if best_ctrl:
+            cnt_ev.append({"point_id": best_ctrl})
         causes.append({
             "id": "H1",
             "hypothesis": "局部异常可能与通道或孔位条件波动有关，尚不能排除混杂因素",
@@ -413,7 +451,7 @@ def _build_causal_skeleton(work: Path, inv: dict) -> dict:
         cause_id = "H1"
         t_match = next((t for t in tables if t.get("table_id") == a0.get("table_id")), t0)
         aid0 = t_match.get("asset_id", aid0)
-        loc0 = f"{t_match.get('sheet', 's01')} {a0.get('metric', col0)}"
+        loc0 = f"{t_match.get('table_id', 'T01')} {t_match.get('sheet', 's01')} {a0.get('metric', col0)}"
         steps.append({
             "cause_id": cause_id,
             "target_asset_id": aid0,
@@ -602,7 +640,10 @@ def do_inspect(ctx: dict, args) -> dict:
         return paginate_items(txt.splitlines(), offset=args.offset, limit=args.limit, max_chars=cap, cursor=args.cursor, search=args.search, regex=args.regex, cmd_prefix=base + " --task")
     if args.skeleton_hints:
         hints = load(work / "skeleton_hints.json") if (work / "skeleton_hints.json").is_file() else {}
-        return paginate_items([hints], offset=args.offset, limit=args.limit, max_chars=cap, cursor=args.cursor, cmd_prefix=base + " --skeleton-hints")
+        if len(dump(hints)) <= max(256, cap - 400):
+            return paginate_items([hints], offset=args.offset, limit=args.limit, max_chars=cap, cursor=args.cursor, cmd_prefix=base + " --skeleton-hints")
+        sections = [{k: v} for k, v in hints.items()]
+        return paginate_items(sections, offset=args.offset, limit=min(args.limit, 4), max_chars=cap, cursor=args.cursor, cmd_prefix=base + " --skeleton-hints")
 
     inv = load(work / "exp_inventory.json")
     ts = inv.get("tables") or []
@@ -688,6 +729,9 @@ def do_plan(ctx: dict, args) -> tuple[ErrorAccumulator, dict]:
     inv = load(work / "exp_inventory.json")
     causal_skel = _build_causal_skeleton(work, inv)
     write(work / "causal_plan_skeleton.json", causal_skel)
+    case_obj = load(ctx["case"]) if ctx["case"] and ctx["case"].is_file() else {}
+    schema_p, _ = contract(case_obj)
+    write(work / "payload_template.json", _build_payload_skeleton(work, inv, schema_p))
     f = load(work / "trend_and_anomaly_frozen.json")
     next_cmd = f"{ENTRY} execute --work \"$W\" --plan \"$W/causal_and_followup_plan.json\""
     ctx["mgr"].record_step_ok(
@@ -1002,7 +1046,17 @@ def main(argv=None) -> int:
         if getattr(args, "task_flag", False):
             args.task = True
         page = do_inspect(ctx, args)
-        print(json.dumps(page, ensure_ascii=False, indent=2)[:HARD_MAX_CHARS - 1])
+        out_txt = json.dumps(page, ensure_ascii=False, indent=2)
+        if len(out_txt) > HARD_MAX_CHARS:
+            slim = {k: v for k, v in page.items() if k != "rendered"}
+            out_txt = json.dumps(slim, ensure_ascii=False, indent=2)
+            if len(out_txt) > HARD_MAX_CHARS:
+                out_txt = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
+            if len(out_txt) > HARD_MAX_CHARS:
+                slim["items"] = []
+                slim["rendered"] = str(page.get("rendered", ""))[: max(0, HARD_MAX_CHARS - 320)]
+                out_txt = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))[:HARD_MAX_CHARS]
+        print(out_txt)
         return 0
     if cmd == "plan":
         acc, res = do_plan(ctx, args)

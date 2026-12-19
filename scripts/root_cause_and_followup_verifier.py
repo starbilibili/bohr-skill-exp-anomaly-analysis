@@ -186,7 +186,7 @@ def verify(w, inv, f, plan, review=None):
         sup = h.get("supporting_evidence")
         counter = h.get("excluding_or_counter_evidence")
         ev_list_ok = isinstance(sup, list) and bool(sup) and isinstance(counter, list) and bool(counter)
-        acc.check(ev_list_ok, "COUNTER_EVIDENCE_REQUIRED", "counter evidence required", path=hpath)
+        acc.check(ev_list_ok, "COUNTER_EVIDENCE_REQUIRED", "counter evidence required", path=hpath, fix_hint="Provide non-empty supporting_evidence and excluding_or_counter_evidence.")
         if not ev_list_ok:
             continue
         cross_seen = set()
@@ -253,6 +253,7 @@ def verify(w, inv, f, plan, review=None):
                             "SHAM_COUNTEREVIDENCE",
                             "counterevidence table mismatch",
                             path=epath,
+                            fix_hint=f"Use a normal control point_id from table(s) {sorted(target_tables)} / batch(es) {sorted(target_batches)}, or an explicit {{'gap': '...'}} entry.",
                         )
                     if target_batches and point_batch_norm:
                         acc.check(
@@ -260,6 +261,7 @@ def verify(w, inv, f, plan, review=None):
                             "SHAM_COUNTEREVIDENCE",
                             "counterevidence batch mismatch",
                             path=epath,
+                            fix_hint=f"Use a normal control point_id from batch(es) {sorted(target_batches)}, or an explicit {{'gap': '...'}} entry.",
                         )
             else:
                 for cerr in cite_errors(w, ev, tables_by_id=tables_by_id, ev_map=ev_map):
@@ -357,7 +359,7 @@ def verify(w, inv, f, plan, review=None):
                 - sum("gap" in e for e in counter),
                 deviations=[anomalies[x]["deviation"] for x in target],
             )
-    acc.check(covered == set(anomalies), "UNREVIEWED_ANOMALIES", "unreviewed anomalies: " + ", ".join(sorted(set(anomalies) - covered)), path="$.causal_hypotheses")
+    acc.check(covered == set(anomalies), "UNREVIEWED_ANOMALIES", "unreviewed anomalies: " + ", ".join(sorted(set(anomalies) - covered)), path="$.causal_hypotheses", fix_hint="Cover every anomaly ID in target_anomaly_ids (start from post-plan causal_plan_skeleton.json).")
     acc.raise_if_errors()
     causes.sort(key=lambda h: (-h["evidence_score"], h["id"]))
     for i, h in enumerate(causes, 1):

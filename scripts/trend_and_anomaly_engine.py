@@ -2,10 +2,37 @@ from common import *
 import exp_stats_math as sm
 
 
+def _schema_fix_hint(path, msg):
+    if "control_ref" in path or "control_ref" in msg:
+        return "Place 'control_ref' ONLY inside trend_windows[*].control_ref (e.g. [{'window':[0,60],'control_ref':'first','fitting_method':'OLS'}]); remove 'control_ref' from root or table_options.<tid>."
+    if "cleaning_rules" in path or "cleaning_rules" in msg:
+        return "cleaning_rules allows only {deduplicate, missing, filter}; keep Na/0 out of missing and use {exact_col: keep_val} for filter."
+    if "prohibited" in msg:
+        return "Remove undeclared key (additionalProperties=false); keep only schema keys from analysis_plan_skeleton.json."
+    return "Inspect skeleton_hints.json or analysis_plan_skeleton.json and fix all flagged fields."
+
+
 def validate(p, inv):
     acc = ErrorAccumulator("plan")
-    schema_errs = validate_against_contract(p, load(ROOT / "schemas/analysis_plan.schema.json"))
-    acc.extend_from_schema_errors(schema_errs, "PLAN_SCHEMA")
+    schema = load(ROOT / "schemas/analysis_plan.schema.json")
+    schema_errs = validate_against_contract(p, schema)
+    for err in schema_errs:
+        text = str(err)
+        epath = text.split(" ", 1)[0] if " " in text else "$"
+        acc.add("PLAN_SCHEMA", text, path=epath, fix_hint=_schema_fix_hint(epath, text))
+    for tid, opts in as_dict(p.get("table_options")).items():
+        if not isinstance(opts, dict):
+            acc.add("PLAN_SCHEMA", f"table_options.{tid} must be an object", path=f"$.table_options.{tid}", fix_hint="Set table_options.<tid> to an object of per-table overrides.")
+            continue
+        merged = {**p, **opts}
+        for err in validate_against_contract(merged, schema):
+            text = str(err)
+            epath = text.split(" ", 1)[0] if " " in text else "$"
+            root_key = epath[2:].split(".", 1)[0].split("[", 1)[0] if epath.startswith("$.") else ""
+            if root_key in opts:
+                full_path = f"$.table_options.{tid}.{epath[2:]}" if epath.startswith("$.") else f"$.table_options.{tid}"
+                msg = text.replace(epath, full_path, 1) if epath != "$" else text
+                acc.add("PLAN_SCHEMA", msg, path=full_path, fix_hint=_schema_fix_hint(full_path, msg))
     c = as_dict(p.get("cleaning_rules"))
     acc.check(
         all(
@@ -435,6 +462,19 @@ def compute(inv, p):
         tid = t["table_id"]
         q = table_qs[tid]
         cfg = validate(q, inv)
+        flt = as_dict(as_dict(q.get("cleaning_rules")).get("filter"))
+        bad_flt = [k for k in flt if k not in set(t["columns"])]
+        if bad_flt:
+            f_acc = ErrorAccumulator("plan")
+            opts_t = as_dict(as_dict(p.get("table_options")).get(tid))
+            fpath = f"$.table_options.{tid}.cleaning_rules.filter" if "cleaning_rules" in opts_t else "$.cleaning_rules.filter"
+            f_acc.add(
+                "INVALID_CLEANING_FILTER",
+                f"cleaning_rules.filter key(s) {bad_flt} not in {tid} columns {t['columns']}",
+                path=fpath,
+                fix_hint="Omit cleaning_rules.filter (missing tokens in cleaning_rules.missing are already excluded) or use {exact_column: keep_value}.",
+            )
+            f_acc.raise_if_errors()
         rows, changes, counts[tid], shifts[tid] = clean(t, q)
         audit.extend(changes)
         art["cleaned_tables/" + tid + ".csv"] = csv_text(rows, t["columns"] + ["_row"])
