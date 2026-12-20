@@ -1,4 +1,5 @@
 from contract_compiler import *
+from contract_compiler import _compact_result_to_budget, _json_utf8_bytes
 
 
 def _refresh_diagnostics_and_state(w, o, inv, status, errors, gates, brief_text=None):
@@ -318,7 +319,10 @@ def inspect_candidate(a):
     failures = attempt + 1 if errors else 0
     if failures >= 3:
         errors.append("circuit_breaker_max_retries")
-    write(path, downgrade(result, schema, errors) if errors else result)
+    out_doc = downgrade(result, schema, errors) if errors else result
+    if _json_utf8_bytes(out_doc) > RESULT_HARD_BYTES:
+        out_doc, _, _ = _compact_result_to_budget(out_doc, schema)
+    write(path, out_doc)
     record = dict(
         candidate=dg("candidate", candidate),
         failures=failures,
@@ -373,7 +377,10 @@ def main(a):
             schema = load(ROOT / "schemas/result_fallback.schema.json")
         path = o / "result.json"
         errors = ["audit input " + type(exc).__name__]
-        write(path, downgrade(obj, schema, errors))
+        deg_doc = downgrade(obj, schema, errors)
+        if _json_utf8_bytes(deg_doc) > RESULT_HARD_BYTES:
+            deg_doc, _, _ = _compact_result_to_budget(deg_doc, schema)
+        write(path, deg_doc)
         write(
             w / "gate_report.json",
             dict(status="partial", blocking_issues=errors, downgrade_sha256=sha(path), gates={"1": False}, gates_passed=0, gates_total=1),

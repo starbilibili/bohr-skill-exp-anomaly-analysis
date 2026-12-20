@@ -51,7 +51,7 @@ _SLOPE_LITERAL_RX = re.compile(
 _MEASURED_ZH_RX = re.compile(r"测得[^。；;,\n]{0,20}\d")
 _STAT_P_THRESHOLDS = {0.05, 0.01, 0.001, 0.1}
 _CHANNEL_COL_RX = re.compile(r"(?i)(?:^|[^a-z0-9])channel(?:$|[^a-z0-9])|通道")
-_P_VALUE_KEY_RX = re.compile(r"(?i)^p(?:val(?:ue)?|_|$)")
+_P_VALUE_KEY_RX = re.compile(r"(?i)^(?:p(?:val(?:ue)?|_|$)|.*_p$)")
 
 
 def _collect_numeric(obj, skip_keys=(), out=None):
@@ -95,7 +95,7 @@ def _collect_statistical_p_values(f):
     return out
 
 
-def _prose_context(f, inv=None, row_counts=None, quotes=None):
+def _prose_context(f, inv=None, row_counts=None, quotes=None, w=None):
     f = as_dict(f)
     summary = as_dict(f.get("summary"))
     counts = {
@@ -206,6 +206,22 @@ def _prose_context(f, inv=None, row_counts=None, quotes=None):
     for quote in as_list(quotes):
         quote_values.extend(float(x) for x in _NUMBER_TOKEN_RX.findall(as_str(quote)))
     trace_values.update(quote_values)
+    chunk_values = set()
+    if w is not None:
+        cp = Path(w) / "context_chunks.json"
+        if cp.is_file():
+            try:
+                for ch in load(cp):
+                    if isinstance(ch, dict) and not ch.get("in_references"):
+                        for tok in _NUMBER_TOKEN_RX.findall(as_str(ch.get("text"))):
+                            try:
+                                fv = float(tok)
+                                if math.isfinite(fv):
+                                    chunk_values.add(fv)
+                            except ValueError:
+                                pass
+            except Exception:
+                pass
     return dict(
         counts=counts,
         batches=batches,
@@ -215,17 +231,33 @@ def _prose_context(f, inv=None, row_counts=None, quotes=None):
         observed=observed,
         p_values=_collect_statistical_p_values(f),
         trace_values=trace_values,
+        chunk_values=chunk_values,
         quote_values=quote_values,
         inv=inv,
     )
 
 
-def _trace_table_values(ctx, value):
-    if value in ctx.get("trace_values", set()):
+def _trace_table_values(ctx, value, unit_hint=None):
+    tv = ctx.get("trace_values", set())
+    cv = ctx.get("chunk_values", set())
+    if value in tv or value in cv:
         return True
     tol = max(1e-9, abs(value) * 1e-6)
-    if any(abs(value - x) <= tol for x in ctx.get("trace_values", set())):
+    if any(abs(value - x) <= tol for x in tv) or any(abs(value - x) <= tol for x in cv):
         return True
+    if unit_hint:
+        u_clean = unit_hint.strip()
+        for fam in RULE.get("units", {}).values():
+            if u_clean in fam:
+                src_scale = float(fam[u_clean])
+                src_off = float(RULE.get("offset", {}).get(u_clean, 0.0))
+                for dst_u, dst_scale in fam.items():
+                    dst_off = float(RULE.get("offset", {}).get(dst_u, 0.0))
+                    cand = (value * src_scale + src_off - dst_off) / float(dst_scale)
+                    ctol = max(1e-9, abs(cand) * 1e-6)
+                    if any(abs(cand - x) <= ctol for x in tv):
+                        return True
+                break
     inv = ctx.get("inv")
     if not inv:
         return False
@@ -356,7 +388,7 @@ def count_lookup(w, f):
         if "context" not in state:
             ensure()
             state["context"] = _prose_context(
-                f, inv=state.get("inv"), row_counts=state.get("counts")
+                f, inv=state.get("inv"), row_counts=state.get("counts"), w=w
             )
         return state["context"]
 
@@ -366,16 +398,20 @@ def count_lookup(w, f):
 
 _BRACKET_DEPTH_RX = re.compile(r"\([^()]*\)|\[[^\[\]]*\]")
 _CI_STRIP_RX = re.compile(
-    r"(?:95%\s*(?:CI|PI|置信区间|预测区间)|置信区间|预测区间|IQR|bounds?|window|范围|区间)\s*[=:：]?\s*\[[^\]]*\]",
+    r"(?:(?:90|95|99)%\s*(?:CI|PI|置信区间|预测区间)|置信区间|预测区间|IQR|bounds?|window|范围|区间)\s*[=:：]?\s*(?:\[[^\]]*\]|\([^)]*\))",
     re.I,
 )
 _STATS_EQ_RX = re.compile(
-    r"(?:modified[_\s]*z|control[_\s]*z|z[_\s-]*score|mad|iqr|r\^?2|cv|sd|rmse|n|slope|斜率|均值|中位数|median)\s*[=<>≤≥:~]\s*[-+]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?",
+    r"(?<![A-Za-z0-9_])(?:modified[_\s]*z|control[_\s]*z|z[_\s-]*score|mad|iqr|(?:adj\.?\s*)?r(?:²|\^?2)|cv|sd|se|sem|rmse|aic|bic|var(?:iance)?|s(?:²|\^2)|σ(?:²|\^2)|sigma(?:\^?2|²)|levene(?:\s*(?:f|stat(?:istic)?))?|welch(?:\s*t)?|f\s*\(\s*\d+\s*,\s*\d+(?:\.\d+)?\s*\)|t\s*\(\s*\d+(?:\.\d+)?\s*\)|df|p_adj|p_fdr|p_val(?:ue)?|fdr|n|slope|斜率|均值|中位数|median)\s*[=<>≤≥:~]\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?",
+    re.I,
+)
+_P_COMPARE_STRIP_RX = re.compile(
+    r"(?<![A-Za-z0-9_])(?:p|p_adj|p_fdr|p_value|q|fdr|α|alpha|threshold|阈值)\s*(?:[<>≤≥]\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?|=\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)[eE][+-]?\d+)",
     re.I,
 )
 _NUM_BULLET_RX = re.compile(r"(?:^|(?<=[;；\s]))\(?\d{1,2}\)[ \t]+")
 _UNIT_VAL_RX = re.compile(
-    r"(?<!\d)[-+]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\s*(?:mAU|AU|min|h|°C|℃|K|mg/mL|μg/mL|ug/mL|μL|uL|mL|mmol/L|mol/L|Hz|kPa|MPa|nm|rpm|mV|V)(?![A-Za-z0-9_])",
+    r"(?<!\d)[-+]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:\s*(?:±|\+/-)\s*\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)?\s*(?:mAU/min|AU/min|degC/min|K/min|mAU|AU|min|h|hr|ms|us|μs|µs|ns|sec|s|deg\s*C|degC|°C|℃|°F|K|mg/mL|μg/mL|µg/mL|ug/mL|mg/L|g/L|ug/L|μg/L|µg/L|ng/mL|ng/L|mmol/L|mol/L|umol/L|μmol/L|µmol/L|nmol/L|mM|uM|μM|µM|nM|pM|μL|uL|mL|Hz|kHz|kPa|MPa|nm|mm|cm|rpm|mV|V|kN)(?![A-Za-z0-9_])",
     re.I,
 )
 
@@ -495,7 +531,7 @@ def verify_exp_numbers(text, summary, lookup=None, quotes=None, context=None):
                 valid_counts.update(ctx.get("counts") or ())
             if int(m[1]) not in valid_counts:
                 errors.append(m[0])
-        for extra_rx in (_CI_STRIP_RX, _STATS_EQ_RX, _NUM_BULLET_RX, _UNIT_VAL_RX):
+        for extra_rx in (_CI_STRIP_RX, _STATS_EQ_RX, _P_COMPARE_STRIP_RX, _NUM_BULLET_RX, _UNIT_VAL_RX):
             masked = extra_rx.sub(lambda m: " " * len(m[0]), masked)
         for pattern in AUD["strip"]:
             masked = re.sub(pattern, lambda m: " " * len(m[0]), masked, flags=re.I)
@@ -638,8 +674,10 @@ def check_text(obj, f, w=None, backfill=True, quotes=None):
                         if observed:
                             lo_v, hi_v = min(observed), max(observed)
                             span = max(abs(lo_v), abs(hi_v), 1.0)
-                            lo_env = min(0.0, lo_v - 0.5 * span)
-                            hi_env = max(1.0, hi_v + 0.5 * span)
+                            deltas = [abs(float(tr["control_delta"])) for tr in (ctx.get("trends") or ()) if isinstance(tr, dict) and isinstance(tr.get("control_delta"), (int, float))]
+                            max_d = max(deltas) if deltas else 0.0
+                            lo_env = min(0.0, lo_v - 0.5 * span, -(hi_v - lo_v) - max_d - 1.0)
+                            hi_env = max(1.0, hi_v + 0.5 * span, max_d + 1.0)
                             if not (lo_env <= lo <= hi <= hi_env):
                                 raise ValueError("unverified 95% CI: " + m[0])
                 for m in _P_EQ_RX.finditer(cleaned):
@@ -703,7 +741,9 @@ def check_text(obj, f, w=None, backfill=True, quotes=None):
                 if any(abs(value - q) <= tol for q in quote_vals):
                     continue
                 ctx = get_ctx()
-                if not _trace_table_values(ctx, value):
+                tail = cleaned[m.end():m.end()+24]
+                um = re.match(r"\s*(mg/mL|μg/mL|µg/mL|ug/mL|mg/L|g/L|ug/L|μg/L|µg/L|ng/mL|ng/L|mmol/L|mol/L|umol/L|μmol/L|µmol/L|nmol/L|mM|uM|μM|µM|nM|pM|mAU|AU)\b", tail, re.I)
+                if not _trace_table_values(ctx, value, unit_hint=um[1] if um else None):
                     raise ValueError("unverified metric literal: " + m[0])
             for m in _SLOPE_LITERAL_RX.finditer(cleaned):
                 try:

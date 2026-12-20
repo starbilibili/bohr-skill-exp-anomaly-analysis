@@ -588,6 +588,8 @@ def do_inventory(ctx: dict, args) -> tuple[ErrorAccumulator, dict]:
         "blocking_issues": inv.get("blocking_issues", []),
     }
     write(work / "data_inventory.json", data_inv)
+    if not (work / "analysis_plan_skeleton.json").is_file():
+        _build_skeletons(ctx)
     if not (work / "candidate.json").exists():
         brief = compile_final_reply_brief(
             status="partial",
@@ -712,7 +714,15 @@ def do_plan(ctx: dict, args) -> tuple[ErrorAccumulator, dict]:
         res["next_cmd"] = f"{ENTRY} plan --work \"$W\" --plan \"$W/analysis_plan.json\""
         return acc, res
 
-    plan_path = Path(args.plan) if getattr(args, "plan", None) else (work / "analysis_plan.json")
+    explicit_plan = getattr(args, "plan", None)
+    plan_path = Path(explicit_plan) if explicit_plan else (work / "analysis_plan.json")
+    if not explicit_plan and not plan_path.is_file():
+        if not (work / "analysis_plan_skeleton.json").is_file() and (work / "exp_inventory.json").is_file():
+            res = _build_skeletons(ctx)
+            res["next_cmd"] = f"{ENTRY} plan --work \"$W\" --plan \"$W/analysis_plan.json\""
+            return acc, res
+        if (work / "analysis_plan_skeleton.json").is_file():
+            plan_path = work / "analysis_plan_skeleton.json"
     if not plan_path.is_file() and getattr(args, "reuse_plan", False) and (work / "analysis_plan_skeleton.json").is_file():
         plan_path = work / "analysis_plan_skeleton.json"
     if not plan_path.is_file():
@@ -877,6 +887,33 @@ def do_compile(ctx: dict, args) -> tuple[ErrorAccumulator, dict]:
     return acc, {"step": "compile", "pending_audit": True, "next_cmd": next_cmd}
 
 
+def _collect_final_metrics(work: Path, out: Path | None, check_repro: bool = False) -> dict:
+    res_p = (out / "result.json") if out else None
+    res = load(res_p) if res_p and res_p.is_file() else {}
+    res_bytes = res_p.stat().st_size if res_p and res_p.is_file() else 0
+    brief_p = (out / "final_reply_brief.md") if out else None
+    brief_txt = brief_p.read_text("utf-8") if brief_p and brief_p.is_file() else ""
+    jsonl_files = sorted(
+        ([str(p.relative_to(work)) for p in work.rglob("*.jsonl")] if work.is_dir() else [])
+        + ([str(p.relative_to(out)) for p in out.rglob("*.jsonl")] if out and out.is_dir() else [])
+    )
+    repro_ok = None
+    if check_repro and out and (out / "repro_exp_analysis.py").is_file():
+        rp = subprocess.run([sys.executable, "-B", str(out / "repro_exp_analysis.py")], capture_output=True, text=True, timeout=60)
+        repro_ok = rp.returncode == 0
+    return {
+        "result_status": res.get("status", "partial"),
+        "result_json_bytes": res_bytes,
+        "compacted_to_index": bool(out and (out / "_index/result_full.json").is_file()),
+        "anomalies_count": len(res.get("anomalies") or []),
+        "curves_count": len(res.get("result_trends") or []),
+        "jsonl_files": jsonl_files,
+        "brief_tokens": estimate_tokens(brief_txt),
+        "brief_preview": brief_txt,
+        "repro_ok": repro_ok,
+    }
+
+
 def do_audit(ctx: dict, args) -> tuple[ErrorAccumulator, dict]:
     acc = ErrorAccumulator("audit")
     work, out = ctx["w"], ctx["o"]
@@ -885,21 +922,21 @@ def do_audit(ctx: dict, args) -> tuple[ErrorAccumulator, dict]:
         argv += ["--case", ctx["case"]]
     _run_script(ctx, "consistency_auditor", argv, acc, err_file="gate_report.json")
     gate = load(work / "gate_report.json") if (work / "gate_report.json").is_file() else {}
-    res = load(out / "result.json") if (out / "result.json").is_file() else {}
-    brief_p = out / "final_reply_brief.md"
-    brief_txt = brief_p.read_text("utf-8") if brief_p.is_file() else ""
-    repro_ok = False
-    if (out / "repro_exp_analysis.py").is_file():
-        rp = subprocess.run([sys.executable, "-B", str(out / "repro_exp_analysis.py")], capture_output=True, text=True, timeout=60)
-        repro_ok = rp.returncode == 0
+    fm = _collect_final_metrics(work, out, check_repro=True)
     return acc, {
         "step": "audit",
         "gate_status": gate.get("status", "partial"),
         "gates_passed": gate.get("gates_passed", 0),
         "gates_total": gate.get("gates_total", 8),
-        "result_status": res.get("status", "partial"),
-        "brief_tokens": estimate_tokens(brief_txt),
-        "repro_ok": repro_ok,
+        "result_status": fm["result_status"],
+        "result_json_bytes": fm["result_json_bytes"],
+        "compacted_to_index": fm["compacted_to_index"],
+        "anomalies_count": fm["anomalies_count"],
+        "curves_count": fm["curves_count"],
+        "jsonl_files": fm["jsonl_files"],
+        "brief_tokens": fm["brief_tokens"],
+        "brief_preview": fm["brief_preview"],
+        "repro_ok": bool(fm["repro_ok"]),
     }
 
 
@@ -908,7 +945,8 @@ def do_status(ctx: dict) -> dict:
     st = ctx["mgr"].load() if ctx["mgr"].exists() else {"status": "uninitialized"}
     diag = load(work / "partial_diagnostics.json") if (work / "partial_diagnostics.json").is_file() else {}
     gate = load(work / "gate_report.json") if (work / "gate_report.json").is_file() else {}
-    return {
+    fm = _collect_final_metrics(work, out, check_repro=(gate.get("status") == "complete"))
+    payload = {
         "case_id": st.get("case_id") or diag.get("case_id"),
         "state_status": st.get("status"),
         "completed_steps": st.get("completed_steps", []),
@@ -916,9 +954,25 @@ def do_status(ctx: dict) -> dict:
         "diag_status": diag.get("status"),
         "gate_status": gate.get("status"),
         "gates_passed": gate.get("gates_passed"),
+        "gates_total": gate.get("gates_total", 8),
+        "result_status": fm["result_status"],
+        "result_json_bytes": fm["result_json_bytes"],
+        "compacted_to_index": fm["compacted_to_index"],
+        "anomalies_count": fm["anomalies_count"],
+        "curves_count": fm["curves_count"],
+        "jsonl_files": fm["jsonl_files"],
+        "brief_tokens": fm["brief_tokens"],
+        "brief_preview": fm["brief_preview"],
+        "repro_ok": fm["repro_ok"],
         "next_cmd": st.get("next_cmd") or diag.get("next_cmd", ""),
         "blocking_issues": st.get("blocking_issues", []),
     }
+    raw = json.dumps(payload, ensure_ascii=False, indent=2)
+    if len(raw) >= HARD_MAX_CHARS:
+        over = len(raw) - (HARD_MAX_CHARS - 32)
+        bp = payload["brief_preview"]
+        payload["brief_preview"] = bp[: max(0, len(bp) - over)] + "…"
+    return payload
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1074,7 +1128,7 @@ def main(argv=None) -> int:
         acc, res = do_audit(ctx, args)
         return _handle_result(ctx, "audit", acc, res)
     if cmd == "status":
-        print(json.dumps(do_status(ctx), ensure_ascii=False, indent=2)[:HARD_MAX_CHARS - 1])
+        print(json.dumps(do_status(ctx), ensure_ascii=False, indent=2))
         return 0
     if cmd == "probe":
         probe_args = [x for x in (args.probe_cmd or []) if x != "--"]
@@ -1101,7 +1155,7 @@ def main(argv=None) -> int:
             if acc.has_errors:
                 return _handle_result(ctx, "bootstrap", acc, res)
         if step_ran("inventory"):
-            acc, res = do_inventory(ctx, argparse.Namespace(bootstrap=True, exclude=None, stdlib_only=args.stdlib_only))
+            acc, res = do_inventory(ctx, argparse.Namespace(bootstrap=not step_ran("bootstrap"), exclude=None, stdlib_only=args.stdlib_only))
             if acc.has_errors:
                 return _handle_result(ctx, "inventory", acc, res)
         if step_ran("plan"):

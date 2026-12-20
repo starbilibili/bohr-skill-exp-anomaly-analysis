@@ -402,12 +402,95 @@ def _build_bna_cohort_summary(orig_bna, max_cohorts=36, max_samples=16):
     return summaries + samples
 
 
-def _compact_bna(orig_bna, cur, schema, fits_ok):
+def _ultra_compact_bna_item(x):
+    if not isinstance(x, dict):
+        return x
+    out = {}
+    for k in ("point_id", "table_id", "row", "x", "value", "deviation", "status"):
+        if k in x:
+            out[k] = x[k]
+    if "dimensions" in x and isinstance(x["dimensions"], dict):
+        out["dimensions"] = {k: v for k, v in list(x["dimensions"].items())[:4]}
+    return out
+
+
+def _ultra_compact_anom_item(a):
+    if not isinstance(a, dict):
+        return a
+    out = {}
+    for k in ("anomaly_id", "point_id", "table_id", "row", "x", "value", "deviation", "status"):
+        if k in a:
+            out[k] = a[k]
+    if "dimensions" in a and isinstance(a["dimensions"], dict):
+        out["dimensions"] = {k: v for k, v in list(a["dimensions"].items())[:4]}
+    return out
+
+
+def _ultra_compact_trend_item(t):
+    if not isinstance(t, dict):
+        return t
+    out = {}
+    for k in ("table_id", "metric", "unit", "series", "window", "n", "slope", "r2", "control_delta"):
+        if k in t:
+            out[k] = t[k]
+    return out
+
+
+def _stratified_pack(pool, cur, key_name, budget_bytes, fits_ok, rank_fn, stratum_fn, min_keep=1):
+    if not pool:
+        return pool
+    base_bytes = _json_utf8_bytes(dict(cur, **{key_name: []}))
+    avail = max(0, budget_bytes - base_bytes - 96)
+    if _json_utf8_bytes(pool) <= avail:
+        return pool
+
+    # Stratified round-robin selection by stratum, ordered by salience inside each stratum.
+    buckets = {}
+    for idx, item in enumerate(pool):
+        st = stratum_fn(item)
+        buckets.setdefault(st, []).append((rank_fn(item, idx), idx))
+    for st in buckets:
+        buckets[st].sort()
+
+    strata_order = sorted(buckets.keys(), key=lambda st: buckets[st][0])
+    ordered_idx = []
+    pos = {st: 0 for st in strata_order}
+    remaining = True
+    while remaining:
+        remaining = False
+        for st in strata_order:
+            i = pos[st]
+            if i < len(buckets[st]):
+                ordered_idx.append(buckets[st][i][1])
+                pos[st] = i + 1
+                remaining = True
+
+    chosen_idx = []
+    used = 2
+    for idx in ordered_idx:
+        ib = _json_utf8_bytes(pool[idx]) + 1
+        if used + ib <= avail:
+            chosen_idx.append(idx)
+            used += ib
+        elif len(chosen_idx) >= min_keep:
+            continue
+    if not chosen_idx and min_keep > 0 and ordered_idx:
+        chosen_idx = [ordered_idx[0]]
+
+    chosen = [pool[i] for i in sorted(chosen_idx)]
+    while len(chosen) > min_keep and _json_utf8_bytes(dict(cur, **{key_name: chosen})) > budget_bytes:
+        chosen.pop()
+    if fits_ok(dict(cur, **{key_name: chosen})):
+        return chosen
+    return pool
+
+
+def _compact_bna(orig_bna, cur, schema, fits_ok, budget_bytes=RESULT_TARGET_BYTES):
     if not orig_bna:
         return orig_bna
 
     def ok(cand_list):
-        return fits_ok(dict(cur, baseline_noise_assessment=cand_list))
+        return bool(cand_list) and fits_ok(dict(cur, baseline_noise_assessment=cand_list))
 
     non_normal = [x for x in orig_bna if isinstance(x, dict) and x.get("status") != "normal_baseline_fluctuation"]
     well_groups = {}
@@ -421,7 +504,7 @@ def _compact_bna(orig_bna, cur, schema, fits_ok):
 
     if len(orig_bna) <= 180:
         cand = [_compact_bna_item(x) for x in orig_bna]
-        if ok(cand):
+        if ok(cand) and _json_utf8_bytes(dict(cur, baseline_noise_assessment=cand)) <= budget_bytes:
             return cand
 
     if len(well_groups) <= 120:
@@ -439,16 +522,42 @@ def _compact_bna(orig_bna, cur, schema, fits_ok):
             if pid not in seen_pids:
                 seen_pids.add(pid)
                 cand.append(_compact_bna_item(x))
-        if ok(cand):
+        if ok(cand) and _json_utf8_bytes(dict(cur, baseline_noise_assessment=cand)) <= budget_bytes:
             return cand
 
-    for max_coh, max_samp in ((36, 16), (24, 8), (12, 4), (12, 0)):
+    for max_coh, max_samp in ((36, 16), (24, 8), (12, 4), (12, 1)):
         cand = _build_bna_cohort_summary(orig_bna, max_cohorts=max_coh, max_samples=max_samp)
-        if ok(cand):
+        if ok(cand) and _json_utf8_bytes(dict(cur, baseline_noise_assessment=cand)) <= budget_bytes:
             return cand
+
+    for item_fn in (_compact_bna_item, _ultra_compact_bna_item):
+        pool = [item_fn(x) for x in orig_bna]
+        if not ok(pool[:1]):
+            continue
+        packed = _stratified_pack(
+            pool,
+            cur,
+            "baseline_noise_assessment",
+            budget_bytes,
+            fits_ok,
+            rank_fn=lambda x, idx: (
+                0 if as_dict(x).get("status") != "normal_baseline_fluctuation" else 1,
+                -abs(_num_or_none(as_dict(x).get("deviation")) or 0.0),
+                idx,
+            ),
+            stratum_fn=lambda x: (
+                as_dict(x).get("table_id"),
+                as_dict(as_dict(x).get("dimensions")).get("batch"),
+                as_dict(as_dict(x).get("dimensions")).get("channel"),
+                as_dict(x).get("status"),
+            ),
+            min_keep=1,
+        )
+        if ok(packed):
+            return packed
 
     normal = [x for x in orig_bna if isinstance(x, dict) and x.get("status") == "normal_baseline_fluctuation"]
-    for cap in (64, 32, 16, 8, 4, 1, 0):
+    for cap in (64, 32, 16, 8, 4, 2, 1):
         cand = list(non_normal[:cap])
         if len(cand) < cap and normal:
             step = max(1, len(normal) // max(1, cap - len(cand)))
@@ -464,54 +573,87 @@ def _compact_bna(orig_bna, cur, schema, fits_ok):
 def _pack_trends(pool, cur, schema, budget_bytes, fits_ok):
     if not pool:
         return pool
-    base_bytes = _json_utf8_bytes(dict(cur, result_trends=[]))
-    avail = max(0, budget_bytes - base_bytes - 128)
-    if _json_utf8_bytes(pool) <= avail:
+    return _stratified_pack(
+        pool,
+        cur,
+        "result_trends",
+        budget_bytes,
+        fits_ok,
+        rank_fn=lambda t, idx: (
+            0 if (as_dict(t).get("saturated") or as_dict(t).get("inflection_points") or as_dict(t).get("plateau_intervals") or as_dict(t).get("timestamp_anomalies")) else 1,
+            0 if as_dict(as_dict(t).get("series")).get("group") == "sample" else 1,
+            -abs(_num_or_none(as_dict(t).get("control_delta")) or 0.0),
+            -abs(_num_or_none(as_dict(t).get("slope")) or 0.0),
+            idx,
+        ),
+        stratum_fn=lambda t: (
+            as_dict(t).get("table_id"),
+            as_dict(t).get("metric"),
+            as_dict(as_dict(t).get("series")).get("group"),
+        ),
+        min_keep=1,
+    )
+
+
+def _pack_anomalies(pool, cur, schema, budget_bytes, fits_ok):
+    if not pool:
         return pool
-
-    first_cohort = set()
-    ranked = []
-    for idx, t in enumerate(pool):
-        if not isinstance(t, dict):
-            ranked.append((1, 1, 1, 0.0, 0.0, idx))
-            continue
-        has_flag = bool(
-            t.get("saturated")
-            or t.get("timestamp_anomalies")
-            or t.get("inflection_points")
-            or t.get("plateau_intervals")
-        )
-        coh = (t.get("table_id"), t.get("metric"), as_dict(t.get("series")).get("group"))
-        is_first = coh not in first_cohort
-        if is_first:
-            first_cohort.add(coh)
-        is_sample = as_dict(t.get("series")).get("group") == "sample"
-        cdelta = abs(_num_or_none(t.get("control_delta")) or 0.0)
-        slp = abs(_num_or_none(t.get("slope")) or 0.0)
-        ranked.append((0 if has_flag else 1, 0 if is_first else 1, 0 if is_sample else 1, -cdelta, -slp, idx))
-
-    ranked.sort()
-    chosen_idx = []
-    used = 2
-    for item in ranked:
-        idx = item[-1]
-        ib = _json_utf8_bytes(pool[idx]) + 1
-        if used + ib <= avail:
-            chosen_idx.append(idx)
-            used += ib
-        elif chosen_idx:
-            break
-    chosen = [pool[i] for i in sorted(chosen_idx)]
-    while chosen and _json_utf8_bytes(dict(cur, result_trends=chosen)) > budget_bytes:
-        chosen.pop()
-    if fits_ok(dict(cur, result_trends=chosen)):
-        return chosen
-    return pool
+    return _stratified_pack(
+        pool,
+        cur,
+        "anomalies",
+        budget_bytes,
+        fits_ok,
+        rank_fn=lambda a, idx: (
+            0 if as_dict(a).get("status") == "true_anomaly" else 1,
+            -abs(_num_or_none(as_dict(a).get("modified_z")) or _num_or_none(as_dict(a).get("control_z")) or 0.0),
+            -abs(_num_or_none(as_dict(a).get("deviation")) or 0.0),
+            idx,
+        ),
+        stratum_fn=lambda a: (
+            as_dict(a).get("table_id"),
+            as_dict(as_dict(a).get("dimensions")).get("batch"),
+            as_dict(as_dict(a).get("dimensions")).get("channel"),
+            as_dict(a).get("metric"),
+        ),
+        min_keep=1,
+    )
 
 
-def _compact_result(projected, schema):
+def _truncate_long_strings(obj, max_str_len=240):
+    if isinstance(obj, str):
+        if len(obj) <= max_str_len:
+            return obj
+        return obj[: max_str_len - 1].rstrip() + "…"
+    if isinstance(obj, list):
+        return [_truncate_long_strings(x, max_str_len=max_str_len) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _truncate_long_strings(v, max_str_len=max_str_len) for k, v in obj.items()}
+    return obj
+
+
+def _compact_list_field(cur, key, max_items, fits_ok, str_cap=None):
+    val = cur.get(key)
+    if not isinstance(val, list) or not val:
+        return cur
+    cand = list(val)
+    if len(cand) > max_items:
+        step = max(1, len(cand) // max(1, max_items))
+        sampled = [cand[i] for i in range(0, len(cand), step)][:max_items]
+        if not sampled:
+            sampled = cand[:1]
+        cand = sampled
+    if str_cap is not None:
+        cand = [_truncate_long_strings(x, max_str_len=str_cap) for x in cand]
+    trial = dict(cur, **{key: cand})
+    if fits_ok(trial):
+        return trial
+    return cur
+
+
+def _compact_result_to_budget(projected, schema, trigger_bytes=RESULT_TRIGGER_BYTES, target_bytes=RESULT_TARGET_BYTES, hard_bytes=RESULT_HARD_BYTES):
     orig_bytes = _json_utf8_bytes(projected)
-    if orig_bytes <= RESULT_TRIGGER_BYTES:
+    if orig_bytes <= trigger_bytes:
         return projected, False, orig_bytes
 
     base_err_cache = [None]
@@ -531,22 +673,23 @@ def _compact_result(projected, schema):
             return True
         return len(errs) <= get_base_err_count()
 
-    if isinstance(cur.get("baseline_noise_assessment"), list) and _json_utf8_bytes(cur["baseline_noise_assessment"]) > 6000:
-        cur["baseline_noise_assessment"] = _compact_bna(cur["baseline_noise_assessment"], cur, schema, fits_ok)
+    # Tier 1: Offload/compact noisy auxiliary lists & extra keys first without touching core analytical structures.
+    if isinstance(cur.get("uncertainty"), list) and _json_utf8_bytes(cur["uncertainty"]) > 2500:
+        cand_unc = _compact_str_list(cur["uncertainty"], max_per_group=2, max_items=20)
+        if cand_unc and fits_ok(dict(cur, uncertainty=cand_unc)):
+            cur["uncertainty"] = cand_unc
+    if isinstance(cur.get("basis_and_risks"), list) and _json_utf8_bytes(cur["basis_and_risks"]) > 3000:
+        dicts = [x for x in cur["basis_and_risks"] if isinstance(x, dict)]
+        others = [x for x in cur["basis_and_risks"] if not isinstance(x, dict)]
+        cand_br = dicts + _compact_str_list(others, max_per_group=2, max_items=20)
+        if cand_br and fits_ok(dict(cur, basis_and_risks=cand_br)):
+            cur["basis_and_risks"] = cand_br
+    if isinstance(cur.get("advisory_issues"), list) and _json_utf8_bytes(cur["advisory_issues"]) > 2000:
+        cand_adv = _compact_str_list(cur["advisory_issues"], max_per_group=2, max_items=12)
+        if cand_adv and fits_ok(dict(cur, advisory_issues=cand_adv)):
+            cur["advisory_issues"] = cand_adv
 
-    if _json_utf8_bytes(cur) > RESULT_TARGET_BYTES:
-        if isinstance(cur.get("uncertainty"), list) and _json_utf8_bytes(cur["uncertainty"]) > 2500:
-            cand_unc = _compact_str_list(cur["uncertainty"], max_per_group=2, max_items=20)
-            if cand_unc and fits_ok(dict(cur, uncertainty=cand_unc)):
-                cur["uncertainty"] = cand_unc
-        if isinstance(cur.get("basis_and_risks"), list) and _json_utf8_bytes(cur["basis_and_risks"]) > 3000:
-            dicts = [x for x in cur["basis_and_risks"] if isinstance(x, dict)]
-            others = [x for x in cur["basis_and_risks"] if not isinstance(x, dict)]
-            cand_br = dicts + _compact_str_list(others, max_per_group=2, max_items=20)
-            if fits_ok(dict(cur, basis_and_risks=cand_br)):
-                cur["basis_and_risks"] = cand_br
-
-    if _json_utf8_bytes(cur) > RESULT_TARGET_BYTES:
+    if _json_utf8_bytes(cur) > target_bytes:
         if isinstance(cur.get("assumptions"), dict) and "assumptions" not in req_keys and _json_utf8_bytes(cur["assumptions"]) > 2000:
             assump = {}
             for ak, av in cur["assumptions"].items():
@@ -562,13 +705,13 @@ def _compact_result(projected, schema):
             if fits_ok(dict(cur, assumptions=assump)):
                 cur["assumptions"] = assump
 
-    if _json_utf8_bytes(cur) > RESULT_TARGET_BYTES:
+    if _json_utf8_bytes(cur) > target_bytes:
         extra_keys = sorted(
             [k for k in cur if k not in protected],
             key=lambda k: -_json_utf8_bytes(cur[k]),
         )
         for k in extra_keys:
-            if _json_utf8_bytes(cur) <= RESULT_TARGET_BYTES:
+            if _json_utf8_bytes(cur) <= target_bytes:
                 break
             if _json_utf8_bytes(cur[k]) <= 600:
                 continue
@@ -577,12 +720,6 @@ def _compact_result(projected, schema):
             if fits_ok(trial):
                 cur = trial
 
-    if _json_utf8_bytes(cur) > RESULT_TARGET_BYTES and isinstance(cur.get("result_trends"), list):
-        orig_trends = cur["result_trends"]
-        trimmed = [_compact_trend_item(t) for t in orig_trends]
-        pool = trimmed if fits_ok(dict(cur, result_trends=trimmed)) else list(orig_trends)
-        cur["result_trends"] = _pack_trends(pool, cur, schema, RESULT_TARGET_BYTES - 512, fits_ok)
-
     if isinstance(cur.get("change_records"), list):
         note = f"offloaded_full_result:_index/result_full.json (orig_bytes={orig_bytes})"
         if note not in cur["change_records"]:
@@ -590,30 +727,155 @@ def _compact_result(projected, schema):
             if fits_ok(dict(cur, change_records=trial_cr)):
                 cur["change_records"] = trial_cr
 
-    if _json_utf8_bytes(cur) > RESULT_TARGET_BYTES:
-        if isinstance(cur.get("baseline_noise_assessment"), list) and len(cur["baseline_noise_assessment"]) > 12:
-            bna_small = _build_bna_cohort_summary(projected.get("baseline_noise_assessment", []), max_cohorts=12, max_samples=4)
-            if fits_ok(dict(cur, baseline_noise_assessment=bna_small)):
-                cur["baseline_noise_assessment"] = bna_small
-        if _json_utf8_bytes(cur) > RESULT_TARGET_BYTES and isinstance(cur.get("anomalies"), list) and _json_utf8_bytes(cur["anomalies"]) > 15000:
-            compact_anom = [_compact_anom_item(a) for a in cur["anomalies"]]
-            if fits_ok(dict(cur, anomalies=compact_anom)):
-                cur["anomalies"] = compact_anom
-        if _json_utf8_bytes(cur) > RESULT_TARGET_BYTES and isinstance(cur.get("result_trends"), list):
-            cur["result_trends"] = _pack_trends(cur["result_trends"], cur, schema, RESULT_TARGET_BYTES - 256, fits_ok)
-        if _json_utf8_bytes(cur) > RESULT_HARD_BYTES:
-            for k in sorted([k for k in cur if k not in req_keys and k not in {"case_id", "status", "summary", "anomalies", "causal_hypotheses", "followup_experiments", "uncertainty", "change_records"}], key=lambda x: -_json_utf8_bytes(cur[x])):
-                if _json_utf8_bytes(cur) <= RESULT_TARGET_BYTES:
-                    break
-                trial = dict(cur)
-                del trial[k]
-                if fits_ok(trial):
-                    cur = trial
+    # Tier 2: Compact baseline_noise_assessment, anomalies, and result_trends safely without zeroing arrays.
+    if _json_utf8_bytes(cur) > target_bytes and isinstance(cur.get("baseline_noise_assessment"), list) and cur["baseline_noise_assessment"]:
+        cur["baseline_noise_assessment"] = _compact_bna(cur["baseline_noise_assessment"], cur, schema, fits_ok, budget_bytes=max(target_bytes, _json_utf8_bytes(cur) - _json_utf8_bytes(cur["baseline_noise_assessment"]) + 16000))
 
-    require(_json_utf8_bytes(cur) <= RESULT_HARD_BYTES, "compacted result exceeds 72000 bytes")
+    if _json_utf8_bytes(cur) > target_bytes and isinstance(cur.get("anomalies"), list) and cur["anomalies"]:
+        compact_anom = [_compact_anom_item(a) for a in cur["anomalies"]]
+        if fits_ok(dict(cur, anomalies=compact_anom)):
+            cur["anomalies"] = compact_anom
+        if _json_utf8_bytes(cur) > target_bytes:
+            anom_budget = max(target_bytes - 512, _json_utf8_bytes(dict(cur, anomalies=[])) + 12000)
+            packed_a = _pack_anomalies(cur["anomalies"], cur, schema, anom_budget, fits_ok)
+            if not packed_a or _json_utf8_bytes(dict(cur, anomalies=packed_a)) > anom_budget:
+                ultra_a = [_ultra_compact_anom_item(a) for a in cur["anomalies"]]
+                if fits_ok(dict(cur, anomalies=ultra_a)):
+                    packed_a = _pack_anomalies(ultra_a, cur, schema, anom_budget, fits_ok)
+            if packed_a and fits_ok(dict(cur, anomalies=packed_a)):
+                cur["anomalies"] = packed_a
+
+    if _json_utf8_bytes(cur) > target_bytes and isinstance(cur.get("result_trends"), list) and cur["result_trends"]:
+        orig_trends = cur["result_trends"]
+        trimmed = [_compact_trend_item(t) for t in orig_trends]
+        pool = trimmed if fits_ok(dict(cur, result_trends=trimmed)) else list(orig_trends)
+        trend_budget = max(target_bytes - 512, _json_utf8_bytes(dict(cur, result_trends=[])) + 10000)
+        cur["result_trends"] = _pack_trends(pool, cur, schema, trend_budget, fits_ok)
+
+    # Tier 3: If still over target/hard budget (extreme closed-contract or massive auxiliary structures),
+    # compress large tables/plans/sources/narratives proportionally and re-pack arrays to fit <= target/hard.
+    if _json_utf8_bytes(cur) > target_bytes:
+        if isinstance(cur.get("sources"), list) and len(cur["sources"]) > 24 and _json_utf8_bytes(cur["sources"]) > 3000:
+            cur = _compact_list_field(cur, "sources", 24, fits_ok)
+        if isinstance(cur.get("experiment_plan"), dict) and _json_utf8_bytes(cur["experiment_plan"]) > 4000:
+            ep = dict(cur["experiment_plan"])
+            if isinstance(ep.get("steps"), list) and len(ep["steps"]) > 12:
+                ep["steps"] = ep["steps"][:10]
+            if isinstance(ep.get("elements"), dict):
+                ep["elements"] = {ek: (ev[:5] if isinstance(ev, list) and len(ev) > 5 else ev) for ek, ev in ep["elements"].items()}
+            if isinstance(ep.get("controls"), list) and len(ep["controls"]) > 12:
+                ep["controls"] = ep["controls"][:12]
+            if fits_ok(dict(cur, experiment_plan=ep)):
+                cur["experiment_plan"] = ep
+        if isinstance(cur.get("element_refs"), dict) and _json_utf8_bytes(cur["element_refs"]) > 3000:
+            er = {ek: (ev[:5] if isinstance(ev, list) and len(ev) > 5 else ev) for ek, ev in cur["element_refs"].items()}
+            if fits_ok(dict(cur, element_refs=er)):
+                cur["element_refs"] = er
+        for lf, max_n, s_cap in (
+            ("basis_and_risks", 16, 200),
+            ("verification_steps", 12, 200),
+            ("followup_experiments", 12, 200),
+            ("causal_hypotheses", 12, 220),
+            ("confirmation_items", 12, 160),
+            ("claims", 12, 240),
+            ("ambiguities_retained", 12, 180),
+            ("resolved_conflicts", 12, 180),
+            ("uncertainty", 12, 180),
+            ("change_records", 12, 180),
+        ):
+            if _json_utf8_bytes(cur) <= target_bytes:
+                break
+            if isinstance(cur.get(lf), list) and _json_utf8_bytes(cur[lf]) > 2500:
+                cur = _compact_list_field(cur, lf, max_n, fits_ok, str_cap=s_cap)
+
+    # Re-pack core analytical arrays cleanly under exact remaining budget.
+    if _json_utf8_bytes(cur) > target_bytes:
+        if isinstance(cur.get("baseline_noise_assessment"), list) and cur["baseline_noise_assessment"]:
+            bna_small = _build_bna_cohort_summary(projected.get("baseline_noise_assessment", []), max_cohorts=12, max_samples=4)
+            if bna_small and fits_ok(dict(cur, baseline_noise_assessment=bna_small)):
+                cur["baseline_noise_assessment"] = bna_small
+            else:
+                cur["baseline_noise_assessment"] = _compact_bna(cur["baseline_noise_assessment"], cur, schema, fits_ok, budget_bytes=target_bytes - 1024)
+        if _json_utf8_bytes(cur) > target_bytes and isinstance(cur.get("anomalies"), list) and cur["anomalies"]:
+            ultra_a = [_ultra_compact_anom_item(a) for a in cur["anomalies"]]
+            pool_a = ultra_a if fits_ok(dict(cur, anomalies=ultra_a)) else cur["anomalies"]
+            cur["anomalies"] = _pack_anomalies(pool_a, cur, schema, target_bytes - 512, fits_ok)
+        if _json_utf8_bytes(cur) > target_bytes and isinstance(cur.get("result_trends"), list) and cur["result_trends"]:
+            ultra_t = [_ultra_compact_trend_item(t) for t in cur["result_trends"]]
+            pool_t = ultra_t if fits_ok(dict(cur, result_trends=ultra_t)) else cur["result_trends"]
+            cur["result_trends"] = _pack_trends(pool_t, cur, schema, target_bytes - 256, fits_ok)
+
+    # Tier 4: Absolute hard-limit enforcement <= hard_bytes (72,000 B) without zeroing core non-empty arrays.
+    if _json_utf8_bytes(cur) > hard_bytes:
+        for k in sorted(
+            [k for k in cur if k not in req_keys and k not in {"case_id", "status", "summary", "anomalies", "result_trends", "baseline_noise_assessment", "causal_hypotheses", "followup_experiments", "uncertainty", "change_records"}],
+            key=lambda x: -_json_utf8_bytes(cur[x]),
+        ):
+            if _json_utf8_bytes(cur) <= target_bytes:
+                break
+            trial = dict(cur)
+            del trial[k]
+            if fits_ok(trial):
+                cur = trial
+
+    if _json_utf8_bytes(cur) > hard_bytes:
+        if isinstance(cur.get("summary"), str) and len(cur["summary"]) > 2000:
+            trial = dict(cur, summary=cur["summary"][:1800].rstrip() + "…")
+            if fits_ok(trial):
+                cur = trial
+        for lf, min_n in (
+            ("sources", 4),
+            ("basis_and_risks", 3),
+            ("verification_steps", 2),
+            ("followup_experiments", 2),
+            ("causal_hypotheses", 2),
+            ("confirmation_items", 2),
+            ("claims", 1),
+            ("uncertainty", 2),
+            ("change_records", 2),
+        ):
+            if _json_utf8_bytes(cur) <= target_bytes:
+                break
+            if isinstance(cur.get(lf), list) and len(cur[lf]) > min_n:
+                cur = _compact_list_field(cur, lf, min_n, fits_ok, str_cap=120)
+        if _json_utf8_bytes(cur) > hard_bytes and isinstance(cur.get("experiment_plan"), dict):
+            ep = dict(cur["experiment_plan"])
+            if isinstance(ep.get("steps"), list) and len(ep["steps"]) > 2:
+                ep["steps"] = [_truncate_long_strings(x, 120) for x in ep["steps"][:2]]
+            if isinstance(ep.get("elements"), dict):
+                ep["elements"] = {ek: (ev[:2] if isinstance(ev, list) and len(ev) > 2 else ev) for ek, ev in ep["elements"].items()}
+            if fits_ok(dict(cur, experiment_plan=ep)):
+                cur["experiment_plan"] = ep
+        if _json_utf8_bytes(cur) > hard_bytes and isinstance(cur.get("baseline_noise_assessment"), list) and len(cur["baseline_noise_assessment"]) > 1:
+            pool_b = [_ultra_compact_bna_item(x) for x in cur["baseline_noise_assessment"]]
+            pool_b = pool_b if fits_ok(dict(cur, baseline_noise_assessment=pool_b[:1])) else cur["baseline_noise_assessment"]
+            cur["baseline_noise_assessment"] = _stratified_pack(
+                pool_b,
+                cur,
+                "baseline_noise_assessment",
+                hard_bytes - 512,
+                fits_ok,
+                rank_fn=lambda x, idx: (0 if as_dict(x).get("status") != "normal_baseline_fluctuation" else 1, idx),
+                stratum_fn=lambda x: (as_dict(x).get("table_id"), as_dict(x).get("status")),
+                min_keep=1,
+            )
+        if _json_utf8_bytes(cur) > hard_bytes and isinstance(cur.get("anomalies"), list) and len(cur["anomalies"]) > 1:
+            pool_a = [_ultra_compact_anom_item(a) for a in cur["anomalies"]]
+            pool_a = pool_a if fits_ok(dict(cur, anomalies=pool_a[:1])) else cur["anomalies"]
+            cur["anomalies"] = _pack_anomalies(pool_a, cur, schema, hard_bytes - 256, fits_ok)
+        if _json_utf8_bytes(cur) > hard_bytes and isinstance(cur.get("result_trends"), list) and len(cur["result_trends"]) > 1:
+            pool_t = [_ultra_compact_trend_item(t) for t in cur["result_trends"]]
+            pool_t = pool_t if fits_ok(dict(cur, result_trends=pool_t[:1])) else cur["result_trends"]
+            cur["result_trends"] = _pack_trends(pool_t, cur, schema, hard_bytes - 128, fits_ok)
+
+    require(_json_utf8_bytes(cur) <= hard_bytes, "compacted result exceeds 72000 bytes")
     if not fits_ok(cur):
         raise ValueError("compacted result violates output_contract")
     return cur, True, orig_bytes
+
+
+def _compact_result(projected, schema):
+    return _compact_result_to_budget(projected, schema)
 
 
 def compile_case(w, inv, f, h, m, case, draft, append, projection, full_sink=None):
@@ -943,6 +1205,8 @@ def main(a):
     candidate = dict(case_id=inv["case_id"], result=result)
     write(w / "candidate.json", candidate)
     pending_doc = downgrade(result, schema, ["pending audit"])
+    if _json_utf8_bytes(pending_doc) > RESULT_HARD_BYTES:
+        pending_doc, _, _ = _compact_result_to_budget(pending_doc, schema)
     require(_json_utf8_bytes(pending_doc) <= RESULT_HARD_BYTES, "pending result exceeds 72000 bytes")
     write(o / "result.json", pending_doc)
     trace(
