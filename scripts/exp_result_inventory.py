@@ -534,7 +534,7 @@ def main(a):
             )
         )[:1600],
     )
-    write(w / "checkpoints/S00_inventory.json", dict(summary, sha256=digest(inv)))
+    write(w / "checkpoints/S00_inventory.json", dict(summary, sha256=digest(inv), inv_file_sha256=sha(w / "exp_inventory.json")))
     schema = contract(case)[0] if case else load(ROOT / "schemas/result_fallback.schema.json")
     bootstrap_outputs(
         w,

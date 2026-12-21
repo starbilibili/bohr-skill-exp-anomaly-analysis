@@ -1,3 +1,4 @@
+from bisect import bisect_left
 from root_cause_and_followup_verifier import *
 from root_cause_and_followup_verifier import (
     _BATCH_COL_RX,
@@ -103,7 +104,9 @@ def _prose_context(f, inv=None, row_counts=None, quotes=None, w=None):
     }
     points = as_list(f.get("anomalies")) + as_list(f.get("baseline_noise_assessment"))
     group_counts = Counter()
+    rep_counts = Counter()
     series_counts = Counter()
+    ctrl_x_counts = Counter()
     batches, channels = set(), set()
     observed = []
     for point in points:
@@ -115,6 +118,17 @@ def _prose_context(f, inv=None, row_counts=None, quotes=None, w=None):
         if dims.get("channel"):
             channels.add(norm_entity("channels", dims["channel"]))
         group_counts[(point.get("table_id"), point.get("metric"), dump(dims))] += 1
+        rep_counts[
+            (
+                point.get("table_id"),
+                point.get("metric"),
+                point.get("x"),
+                dims.get("batch"),
+                dims.get("channel"),
+                dims.get("group"),
+                dims.get("sample"),
+            )
+        ] += 1
         series_counts[
             (
                 point.get("table_id"),
@@ -124,12 +138,16 @@ def _prose_context(f, inv=None, row_counts=None, quotes=None, w=None):
                 dims.get("group"),
             )
         ] += 1
+        if point.get("control"):
+            ctrl_x_counts[(point.get("table_id"), point.get("metric"), point.get("x"))] += 1
         for key in ("value", "baseline", "deviation"):
             value = point.get(key)
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 observed.append(float(value))
     counts.update(group_counts.values())
+    counts.update(rep_counts.values())
     counts.update(series_counts.values())
+    counts.update(ctrl_x_counts.values())
     if row_counts:
 
         def walk(value):
@@ -222,6 +240,8 @@ def _prose_context(f, inv=None, row_counts=None, quotes=None, w=None):
                                 pass
             except Exception:
                 pass
+    tv_sorted = sorted(trace_values)
+    cv_sorted = sorted(chunk_values)
     return dict(
         counts=counts,
         batches=batches,
@@ -232,9 +252,18 @@ def _prose_context(f, inv=None, row_counts=None, quotes=None, w=None):
         p_values=_collect_statistical_p_values(f),
         trace_values=trace_values,
         chunk_values=chunk_values,
+        tv_sorted=tv_sorted,
+        cv_sorted=cv_sorted,
         quote_values=quote_values,
         inv=inv,
     )
+
+
+def _has_near_sorted(arr, val, tol):
+    if not arr:
+        return False
+    idx = bisect_left(arr, val - tol)
+    return idx < len(arr) and abs(arr[idx] - val) <= tol
 
 
 def _trace_table_values(ctx, value, unit_hint=None):
@@ -243,7 +272,13 @@ def _trace_table_values(ctx, value, unit_hint=None):
     if value in tv or value in cv:
         return True
     tol = max(1e-9, abs(value) * 1e-6)
-    if any(abs(value - x) <= tol for x in tv) or any(abs(value - x) <= tol for x in cv):
+    tv_s = ctx.get("tv_sorted")
+    cv_s = ctx.get("cv_sorted")
+    if tv_s is not None and _has_near_sorted(tv_s, value, tol):
+        return True
+    if cv_s is not None and _has_near_sorted(cv_s, value, tol):
+        return True
+    if tv_s is None and (any(abs(value - x) <= tol for x in tv) or any(abs(value - x) <= tol for x in cv)):
         return True
     if unit_hint:
         u_clean = unit_hint.strip()
@@ -255,7 +290,7 @@ def _trace_table_values(ctx, value, unit_hint=None):
                     dst_off = float(RULE.get("offset", {}).get(dst_u, 0.0))
                     cand = (value * src_scale + src_off - dst_off) / float(dst_scale)
                     ctol = max(1e-9, abs(cand) * 1e-6)
-                    if any(abs(cand - x) <= ctol for x in tv):
+                    if (tv_s is not None and _has_near_sorted(tv_s, cand, ctol)) or (tv_s is None and any(abs(cand - x) <= ctol for x in tv)):
                         return True
                 break
     inv = ctx.get("inv")
@@ -398,15 +433,15 @@ def count_lookup(w, f):
 
 _BRACKET_DEPTH_RX = re.compile(r"\([^()]*\)|\[[^\[\]]*\]")
 _CI_STRIP_RX = re.compile(
-    r"(?:(?:90|95|99)%\s*(?:CI|PI|置信区间|预测区间)|置信区间|预测区间|IQR|bounds?|window|范围|区间)\s*[=:：]?\s*(?:\[[^\]]*\]|\([^)]*\))",
+    r"(?:(?:90|95|99)%\s*(?:CI|PI|置信区间|预测区间)|置信区间|预测区间|IQR|bounds?|window|范围|区间)\s*(?:of|for|is|为)?\s*[=:：]?\s*(?:\[[^\]]*\]|\([^)]*\))",
     re.I,
 )
 _STATS_EQ_RX = re.compile(
-    r"(?<![A-Za-z0-9_])(?:modified[_\s]*z|control[_\s]*z|z[_\s-]*score|mad|iqr|(?:adj\.?\s*)?r(?:²|\^?2)|cv|sd|se|sem|rmse|aic|bic|var(?:iance)?|s(?:²|\^2)|σ(?:²|\^2)|sigma(?:\^?2|²)|levene(?:\s*(?:f|stat(?:istic)?))?|welch(?:\s*t)?|f\s*\(\s*\d+\s*,\s*\d+(?:\.\d+)?\s*\)|t\s*\(\s*\d+(?:\.\d+)?\s*\)|df|p_adj|p_fdr|p_val(?:ue)?|fdr|n|slope|斜率|均值|中位数|median)\s*[=<>≤≥:~]\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?",
+    r"(?<![A-Za-z0-9_])(?:modified[_\s]*z|control[_\s]*z|z[_\s-]*score|mad|iqr|(?:adj\.?\s*|adjusted\s+)?r(?:²|\^?2)|cv|sd|se|sem|rmse|aic|bic|icc|var(?:iance)?|s(?:²|\^2)|σ(?:²|\^2)|sigma(?:\^?2|²)|(?:levene|brown[-\s]*forsythe)(?:['’]?s)?(?:\s*(?:f|stat(?:istic)?|p(?:_val(?:ue)?)?))?|(?:welch|student)(?:['’]?s)?(?:\s*t)?|shapiro(?:[-\s]*wilk)?(?:\s*(?:w|p))?|kruskal(?:[-\s]*wallis)?(?:\s*(?:h|p))?|mann[-\s]*whitney(?:\s*(?:u|p))?|wilcoxon(?:\s*(?:w|v|p))?|f\s*\(\s*\d+\s*,\s*\d+(?:\.\d+)?\s*\)|t\s*\(\s*\d+(?:\.\d+)?\s*\)|[tfwhu]\s*(?=\s*[=<>≤≥:~])|df|p_adj|p_fdr|p_val(?:ue)?|fdr|n|slope|斜率|均值|中位数|median)\s*[=<>≤≥:~]\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:(?:[eE][+-]?\d+)|(?:\s*[×x*]\s*10\^?[+-]?\d+))?",
     re.I,
 )
 _P_COMPARE_STRIP_RX = re.compile(
-    r"(?<![A-Za-z0-9_])(?:p|p_adj|p_fdr|p_value|q|fdr|α|alpha|threshold|阈值)\s*(?:[<>≤≥]\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?|=\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)[eE][+-]?\d+)",
+    r"(?<![A-Za-z0-9_])(?:(?:levene|shapiro|welch|kruskal|wilcoxon|mann[-\s]*whitney)(?:['’]?s)?\s+)?(?:p|p_adj|p_fdr|p_value|q|fdr|α|alpha|threshold|阈值)\s*(?:[<>≤≥]\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:(?:[eE][+-]?\d+)|(?:\s*[×x*]\s*10\^?[+-]?\d+))?|=\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:(?:[eE][+-]?\d+)|(?:\s*[×x*]\s*10\^?[+-]?\d+)))",
     re.I,
 )
 _NUM_BULLET_RX = re.compile(r"(?:^|(?<=[;；\s]))\(?\d{1,2}\)[ \t]+")
@@ -684,6 +719,8 @@ def check_text(obj, f, w=None, backfill=True, quotes=None):
                     before = cleaned[: m.start()]
                     if re.search(r"(?:参考|reference|threshold|阈值|alpha|α)\s*$", before, re.I):
                         continue
+                    if re.search(r"shapiro[^。；;\n]{0,30}$", before, re.I):
+                        continue
                     try:
                         value = float(m[1])
                     except ValueError:
@@ -695,8 +732,8 @@ def check_text(obj, f, w=None, backfill=True, quotes=None):
                     if not p_values:
                         continue
                     token = re.sub(r"^[+-]", "", m[1])
-                    digits = token.split(".")[1] if "." in token and "e" not in token.lower() else 6
-                    tol = 0.5 * 10 ** (-len(digits)) + 1e-9
+                    n_dec = len(token.split(".")[1]) if "." in token and "e" not in token.lower() else 6
+                    tol = 0.5 * 10 ** (-n_dec) + 1e-9
                     matched = any(abs(value - p) <= max(tol, abs(p) * 1e-6) for p in p_values)
                     if not matched:
                         quote_vals = []
@@ -742,17 +779,19 @@ def check_text(obj, f, w=None, backfill=True, quotes=None):
                     continue
                 ctx = get_ctx()
                 tail = cleaned[m.end():m.end()+24]
-                um = re.match(r"\s*(mg/mL|μg/mL|µg/mL|ug/mL|mg/L|g/L|ug/L|μg/L|µg/L|ng/mL|ng/L|mmol/L|mol/L|umol/L|μmol/L|µmol/L|nmol/L|mM|uM|μM|µM|nM|pM|mAU|AU)\b", tail, re.I)
+                um = re.match(r"\s*(mg/mL|μg/mL|µg/mL|ug/mL|mg/L|g/L|ug/L|μg/L|µg/L|ng/mL|ng/L|mmol/L|mol/L|umol/L|μmol/L|µmol/L|nmol/L|mM|uM|μM|µM|nM|pM|mAU|AU|degC|°C|℃|K|ms|us|μs|µs|s|min|h|mV|V|mm|cm|m|N|kN)(?![A-Za-z0-9_])", tail, re.I)
                 if not _trace_table_values(ctx, value, unit_hint=um[1] if um else None):
                     raise ValueError("unverified metric literal: " + m[0])
             for m in _SLOPE_LITERAL_RX.finditer(cleaned):
+                if cleaned[m.end():m.end()+2].lstrip()[:1] in ("%", "％"):
+                    continue
                 try:
                     value = float(m[1])
                 except ValueError:
                     continue
                 token = re.sub(r"^[+-]", "", m[1])
-                digits = token.split(".")[1] if "." in token and "e" not in token.lower() else 6
-                tol = 0.5 * 10 ** (-len(digits)) + 1e-9
+                n_dec = len(token.split(".")[1]) if "." in token and "e" not in token.lower() else 6
+                tol = 0.5 * 10 ** (-n_dec) + 1e-9
                 slopes = []
                 ctx = get_ctx()
                 if ctx:
@@ -765,7 +804,29 @@ def check_text(obj, f, w=None, backfill=True, quotes=None):
                         and isinstance(t.get("slope"), (int, float))
                         and not isinstance(t.get("slope"), bool)
                     ]
-                if not any(abs(value - s) <= tol for s in slopes):
+                matched_slope = any(abs(value - s) <= tol for s in slopes)
+                if not matched_slope:
+                    stail = cleaned[m.end():m.end()+24]
+                    sm_u = re.match(r"\s*([A-Za-zμµ°℃]+)/([A-Za-z]+)\b", stail)
+                    if sm_u:
+                        uy, ux = sm_u.group(1), sm_u.group(2)
+                        yf = next((fam for fam in RULE.get("units", {}).values() if uy in fam), None)
+                        tfam = RULE.get("units", {}).get("time", {})
+                        if yf and ux in tfam:
+                            for tr in as_list(f.get("result_trends")):
+                                if not isinstance(tr, dict) or not isinstance(tr.get("slope"), (int, float)):
+                                    continue
+                                tu = str(tr.get("unit") or "")
+                                if tu in yf:
+                                    for xu_base in ("min", "s", "h"):
+                                        if xu_base in tfam:
+                                            conv_s = value * (float(yf[uy]) / float(yf[tu])) * (float(tfam[xu_base]) / float(tfam[ux]))
+                                            if abs(conv_s - float(tr["slope"])) <= max(tol * (abs(conv_s) / (abs(value) or 1.0)), 1e-6):
+                                                matched_slope = True
+                                                break
+                                if matched_slope:
+                                    break
+                if not matched_slope:
                     raise ValueError("unverified slope literal: " + m[0])
 
     if backfill:
@@ -1053,16 +1114,17 @@ def reconcile(w, inv, f, h, payload):
 
 def main(a):
     w = a.work
-    inv, p, f, h = parity(w, a.output)
+    digs = {}
+    inv, p, f, h = parity(w, a.output, digs=digs)
     result = reconcile(w, inv, f, h, load(a.payload))
     write(w / "reconciled_exp_metrics.json", result)
     write(w / "verified_exp_snippet.md", snippet(f))
     write(
         w / "checkpoints/S04_reconcile.json",
         dict(
-            inv=digest(inv),
-            f=digest(f),
-            h=digest(h),
+            inv=digs.get("inv") or digest(inv),
+            f=digs.get("f") or digest(f),
+            h=digs.get("h") or digest(h),
             payload=digest(result["payload"]),
             result=digest(result),
         ),

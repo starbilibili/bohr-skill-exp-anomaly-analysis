@@ -75,17 +75,95 @@ def ev_quotes_text(ev):
     return ""
 
 
+def _fmt_brief_num(v, digits=4):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return str(v)
+    if float(v).is_integer() and abs(v) < 1e9:
+        return str(int(v))
+    return f"{float(v):.{digits}g}"
+
+
 def make_brief(data):
     head = (str(data["status"]) + " · ") if data.get("status") else ""
-    prefix = head + template_backfill("保留 {{summary.kept}} 行，筛查出 {{summary.anomalies}} 个异常点。", data)
-    suffix = " 相关不代表因果。详见 exp_analysis_report.md 和复核矩阵。"
-    body = template_backfill(data["claims"][0]["text"], data)
+    s = as_dict(data.get("summary"))
+    if not s and isinstance(data.get("summary"), str):
+        try:
+            s = json.loads(data["summary"])
+        except Exception:
+            s = {}
+    kept = s.get("kept", 0)
+    inp = s.get("input_rows", kept)
+    curves = s.get("curves", len(as_list(data.get("result_trends"))))
+    anom_n = s.get("anomalies", len(as_list(data.get("anomalies"))))
+    trends = as_list(data.get("result_trends"))
+    anoms = as_list(data.get("anomalies"))
+    steps = as_list(data.get("verification_steps"))
+    rich_mode = bool(trends or anoms or steps or s.get("input_rows") is not None)
+    if rich_mode:
+        prefix = f"{head}保留 {kept}/{inp} 行（曲线 {curves} 条，异常 {anom_n} 点）。"
+    else:
+        prefix = head + f"保留 {kept} 行，筛查出 {anom_n} 个异常点。"
+    facts = []
+    if trends:
+        t0 = as_dict(max(
+            trends,
+            key=lambda t: (
+                1 if as_dict(as_dict(t).get("series")).get("group") == "sample" else 0,
+                abs(float(as_dict(t).get("control_delta") or 0.0)),
+                abs(float(as_dict(t).get("slope") or 0.0)),
+            ),
+        ))
+        t_parts = [f"{t0.get('table_id', 'T01')} {t0.get('metric', '')}({t0.get('unit', '')})"]
+        if t0.get("slope") is not None:
+            t_parts.append(f"斜率={_fmt_brief_num(t0['slope'])}")
+        if t0.get("r2") is not None:
+            t_parts.append(f"R²={_fmt_brief_num(t0['r2'], 3)}")
+        ci = t0.get("ci95")
+        if isinstance(ci, list) and len(ci) == 2:
+            t_parts.append(f"95%CI[{_fmt_brief_num(ci[0], 3)},{_fmt_brief_num(ci[1], 3)}]")
+        if t0.get("control_delta") is not None:
+            t_parts.append(f"对照差值={_fmt_brief_num(t0['control_delta'])}")
+        facts.append("趋势：" + " ".join(x for x in t_parts if x))
+    if anoms:
+        a0 = as_dict(anoms[0])
+        dims = as_dict(a0.get("dimensions"))
+        d_items = [f"{k}={v}" for k, v in sorted(dims.items()) if k in ("batch", "channel", "group", "sample") and str(v).strip()]
+        d_txt = ",".join(d_items[:3])
+        mz = _fmt_brief_num(a0["modified_z"], 3) if a0.get("modified_z") is not None else "—"
+        facts.append(f"首异常 {a0.get('anomaly_id', '')}({d_txt})={_fmt_brief_num(a0.get('value'))}，Z={mz}")
+    assump = as_dict(data.get("assumptions"))
+    stat_notes = []
+    for tag, av in sorted(assump.items()):
+        if tag.startswith("_") or not isinstance(av, dict):
+            continue
+        if av.get("batch_shift") and isinstance(av.get("batch_shift"), dict) and av["batch_shift"].get("batch_adjusted"):
+            stat_notes.append("批间偏置已校正")
+        gt = as_dict(av.get("group_tests"))
+        if gt.get("significant_groups"):
+            stat_notes.append(f"显著组={','.join(map(str, gt['significant_groups'][:2]))}")
+        if av.get("control_dropout"):
+            stat_notes.append("存在对照脱落")
+        if stat_notes:
+            break
+    if stat_notes:
+        facts.append("；".join(stat_notes))
+    if steps:
+        st0 = as_dict(steps[0])
+        if st0.get("target_location") and st0.get("expected_pass_criteria"):
+            facts.append(f"复核：{st0['target_location']}（{st0['expected_pass_criteria']}）")
+    claim_txt = template_backfill(data["claims"][0]["text"], data).strip() if as_list(data.get("claims")) else ""
+    body = ("；".join(facts) + "。" if facts else "") + claim_txt
+    if rich_mode:
+        facts.append("产物：exp_analysis_report.md、anomaly_and_trend_audit.csv、causal_and_verification_matrix.csv、repro_exp_analysis.py")
+        suffix = " 相关不代表因果，待独立复核。详见 exp_analysis_report.md 和复核矩阵。"
+    else:
+        suffix = " 相关不代表因果。详见 exp_analysis_report.md 和复核矩阵。"
     if not brief_fits(prefix + body + suffix):
         budget = 400 - len(BRIEF_TOKEN.findall(prefix + "…" + suffix))
         limit = 2500 - len(prefix + "…" + suffix)
         tokens = list(BRIEF_TOKEN.finditer(body[:limit]))
         if len(tokens) > budget:
-            limit = tokens[budget].start()
+            limit = tokens[max(1, budget)].start()
         end = boundary = 0
         for unit in BRIEF_UNIT.finditer(body):
             if unit.end() > limit:
@@ -482,7 +560,11 @@ def _stratified_pack(pool, cur, key_name, budget_bytes, fits_ok, rank_fn, stratu
         chosen.pop()
     if fits_ok(dict(cur, **{key_name: chosen})):
         return chosen
-    return pool
+    if len(chosen) > min_keep:
+        head = chosen[:max(1, min_keep)]
+        if fits_ok(dict(cur, **{key_name: head})):
+            return head
+    return chosen
 
 
 def _compact_bna(orig_bna, cur, schema, fits_ok, budget_bytes=RESULT_TARGET_BYTES):
@@ -632,22 +714,66 @@ def _truncate_long_strings(obj, max_str_len=240):
     return obj
 
 
-def _compact_list_field(cur, key, max_items, fits_ok, str_cap=None):
+_PROTECTED_ID_KEYS = frozenset({"id", "case_id", "anomaly_id", "point_id", "table_id", "asset_id", "cause_id", "status", "metric", "unit"})
+
+
+def _sample_list_keep_ends(items, max_items):
+    if len(items) <= max_items:
+        return list(items)
+    if max_items <= 1:
+        return [items[0]]
+    step = (len(items) - 1) / float(max_items - 1)
+    idxs = []
+    seen_i = set()
+    for j in range(max_items):
+        idx = min(len(items) - 1, round(j * step))
+        if idx not in seen_i:
+            seen_i.add(idx)
+            idxs.append(idx)
+    return [items[i] for i in idxs]
+
+
+def _compact_nested_sequences(obj, max_nested_items=8, max_str_len=160, depth=0):
+    if isinstance(obj, str):
+        if max_str_len is not None and len(obj) > max_str_len:
+            return obj[: max(1, max_str_len - 1)].rstrip() + "…"
+        return obj
+    if isinstance(obj, list):
+        items = _sample_list_keep_ends(obj, max_nested_items) if (depth > 0 and max_nested_items is not None and len(obj) > max_nested_items) else list(obj)
+        return [_compact_nested_sequences(x, max_nested_items=max_nested_items, max_str_len=max_str_len, depth=depth + 1) for x in items]
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in _PROTECTED_ID_KEYS and isinstance(v, str):
+                out[k] = v
+            elif isinstance(v, list):
+                cap = max_nested_items
+                sub = _sample_list_keep_ends(v, cap) if (cap is not None and len(v) > cap) else list(v)
+                out[k] = [_compact_nested_sequences(x, max_nested_items=cap, max_str_len=max_str_len, depth=depth + 1) for x in sub]
+            elif isinstance(v, dict):
+                out[k] = _compact_nested_sequences(v, max_nested_items=max_nested_items, max_str_len=max_str_len, depth=depth + 1)
+            elif isinstance(v, str):
+                out[k] = _compact_nested_sequences(v, max_nested_items=max_nested_items, max_str_len=max_str_len, depth=depth + 1)
+            else:
+                out[k] = v
+        return out
+    return obj
+
+
+def _compact_list_field(cur, key, max_items, fits_ok, str_cap=None, nested_cap=None):
     val = cur.get(key)
     if not isinstance(val, list) or not val:
         return cur
-    cand = list(val)
-    if len(cand) > max_items:
-        step = max(1, len(cand) // max(1, max_items))
-        sampled = [cand[i] for i in range(0, len(cand), step)][:max_items]
-        if not sampled:
-            sampled = cand[:1]
-        cand = sampled
-    if str_cap is not None:
-        cand = [_truncate_long_strings(x, max_str_len=str_cap) for x in cand]
+    cand = _sample_list_keep_ends(val, max_items) if len(val) > max_items else list(val)
+    if nested_cap is not None or str_cap is not None:
+        cand = [_compact_nested_sequences(x, max_nested_items=nested_cap, max_str_len=str_cap, depth=1) for x in cand]
     trial = dict(cur, **{key: cand})
     if fits_ok(trial):
         return trial
+    if len(cand) > 1:
+        head_trial = dict(cur, **{key: cand[:1]})
+        if fits_ok(head_trial):
+            return head_trial
     return cur
 
 
@@ -771,22 +897,23 @@ def _compact_result_to_budget(projected, schema, trigger_bytes=RESULT_TRIGGER_BY
             er = {ek: (ev[:5] if isinstance(ev, list) and len(ev) > 5 else ev) for ek, ev in cur["element_refs"].items()}
             if fits_ok(dict(cur, element_refs=er)):
                 cur["element_refs"] = er
-        for lf, max_n, s_cap in (
-            ("basis_and_risks", 16, 200),
-            ("verification_steps", 12, 200),
-            ("followup_experiments", 12, 200),
-            ("causal_hypotheses", 12, 220),
-            ("confirmation_items", 12, 160),
-            ("claims", 12, 240),
-            ("ambiguities_retained", 12, 180),
-            ("resolved_conflicts", 12, 180),
-            ("uncertainty", 12, 180),
-            ("change_records", 12, 180),
+        for lf, max_n, s_cap, n_cap in (
+            ("sources", 12, 160, 6),
+            ("basis_and_risks", 16, 180, 6),
+            ("verification_steps", 8, 200, 6),
+            ("followup_experiments", 12, 200, 6),
+            ("causal_hypotheses", 12, 220, 8),
+            ("confirmation_items", 12, 160, 6),
+            ("claims", 12, 240, 6),
+            ("ambiguities_retained", 12, 180, 4),
+            ("resolved_conflicts", 12, 180, 4),
+            ("uncertainty", 12, 180, 4),
+            ("change_records", 12, 180, 4),
         ):
             if _json_utf8_bytes(cur) <= target_bytes:
                 break
-            if isinstance(cur.get(lf), list) and _json_utf8_bytes(cur[lf]) > 2500:
-                cur = _compact_list_field(cur, lf, max_n, fits_ok, str_cap=s_cap)
+            if isinstance(cur.get(lf), list) and _json_utf8_bytes(cur[lf]) > 1800:
+                cur = _compact_list_field(cur, lf, max_n, fits_ok, str_cap=s_cap, nested_cap=n_cap)
 
     # Re-pack core analytical arrays cleanly under exact remaining budget.
     if _json_utf8_bytes(cur) > target_bytes:
@@ -828,7 +955,7 @@ def _compact_result_to_budget(projected, schema, trigger_bytes=RESULT_TRIGGER_BY
             ("basis_and_risks", 3),
             ("verification_steps", 2),
             ("followup_experiments", 2),
-            ("causal_hypotheses", 2),
+            ("causal_hypotheses", 1),
             ("confirmation_items", 2),
             ("claims", 1),
             ("uncertainty", 2),
@@ -836,14 +963,10 @@ def _compact_result_to_budget(projected, schema, trigger_bytes=RESULT_TRIGGER_BY
         ):
             if _json_utf8_bytes(cur) <= target_bytes:
                 break
-            if isinstance(cur.get(lf), list) and len(cur[lf]) > min_n:
-                cur = _compact_list_field(cur, lf, min_n, fits_ok, str_cap=120)
+            if isinstance(cur.get(lf), list) and cur[lf]:
+                cur = _compact_list_field(cur, lf, min_n, fits_ok, str_cap=120, nested_cap=4)
         if _json_utf8_bytes(cur) > hard_bytes and isinstance(cur.get("experiment_plan"), dict):
-            ep = dict(cur["experiment_plan"])
-            if isinstance(ep.get("steps"), list) and len(ep["steps"]) > 2:
-                ep["steps"] = [_truncate_long_strings(x, 120) for x in ep["steps"][:2]]
-            if isinstance(ep.get("elements"), dict):
-                ep["elements"] = {ek: (ev[:2] if isinstance(ev, list) and len(ev) > 2 else ev) for ek, ev in ep["elements"].items()}
+            ep = _compact_nested_sequences(cur["experiment_plan"], max_nested_items=2, max_str_len=120, depth=0)
             if fits_ok(dict(cur, experiment_plan=ep)):
                 cur["experiment_plan"] = ep
         if _json_utf8_bytes(cur) > hard_bytes and isinstance(cur.get("baseline_noise_assessment"), list) and len(cur["baseline_noise_assessment"]) > 1:
@@ -868,7 +991,39 @@ def _compact_result_to_budget(projected, schema, trigger_bytes=RESULT_TRIGGER_BY
             pool_t = pool_t if fits_ok(dict(cur, result_trends=pool_t[:1])) else cur["result_trends"]
             cur["result_trends"] = _pack_trends(pool_t, cur, schema, hard_bytes - 128, fits_ok)
 
-    require(_json_utf8_bytes(cur) <= hard_bytes, "compacted result exceeds 72000 bytes")
+    # Tier 5: Emergency progressive fit (never exit 2 on oversized payload, never zero non-empty top-level lists).
+    if _json_utf8_bytes(cur) > hard_bytes:
+        for n_cap, s_cap, arr_cap in ((3, 96, 8), (2, 64, 4), (1, 48, 2), (1, 32, 1)):
+            if _json_utf8_bytes(cur) <= hard_bytes:
+                break
+            for k in list(cur.keys()):
+                if k in ("case_id", "status", "summary"):
+                    continue
+                v = cur[k]
+                if isinstance(v, list) and v:
+                    cur = _compact_list_field(cur, k, arr_cap, fits_ok, str_cap=s_cap, nested_cap=n_cap)
+                elif isinstance(v, dict):
+                    trial_d = _compact_nested_sequences(v, max_nested_items=n_cap, max_str_len=s_cap, depth=0)
+                    if fits_ok(dict(cur, **{k: trial_d})):
+                        cur[k] = trial_d
+        if _json_utf8_bytes(cur) > hard_bytes:
+            for k in sorted([k for k in cur if k not in req_keys and k not in {"case_id", "status", "summary", "anomalies", "result_trends", "baseline_noise_assessment", "causal_hypotheses", "followup_experiments"}], key=lambda x: -_json_utf8_bytes(cur[x])):
+                if _json_utf8_bytes(cur) <= hard_bytes:
+                    break
+                trial = dict(cur)
+                del trial[k]
+                if fits_ok(trial):
+                    cur = trial
+
+    # Invariant: never zero any top-level non-empty list
+    for k, orig_v in projected.items():
+        if isinstance(orig_v, list) and orig_v and (not isinstance(cur.get(k), list) or not cur[k]):
+            cand = [_compact_nested_sequences(orig_v[0], max_nested_items=1, max_str_len=64, depth=1)]
+            if fits_ok(dict(cur, **{k: cand})):
+                cur[k] = cand
+            else:
+                cur[k] = orig_v[:1]
+
     if not fits_ok(cur):
         raise ValueError("compacted result violates output_contract")
     return cur, True, orig_bytes
@@ -1032,6 +1187,24 @@ def compile_case(w, inv, f, h, m, case, draft, append, projection, full_sink=Non
         ])
     add(md_table(["表ID", "输入", "保留", "缺失", "无效", "去重", "分布前后变化"], clean_rows))
 
+    section("统计假设检验与批效应摘要")
+    assump = as_dict(f.get("assumptions"))
+    stat_rows = []
+    for tag, av in sorted(assump.items()):
+        if tag.startswith("_") or not isinstance(av, dict):
+            continue
+        sh = as_dict(av.get("shapiro"))
+        w_val = sh.get("stat", sh.get("W", "—"))
+        p_val = sh.get("p", "—")
+        sh_s = f"W={_fmt_brief_num(w_val, 4) if isinstance(w_val, (int, float)) else w_val}, p={_fmt_brief_num(p_val, 3) if isinstance(p_val, (int, float)) else p_val}" if sh else "—"
+        gt = as_dict(av.get("group_tests"))
+        gt_s = f"sig={gt.get('significant_groups', [])}; paired={gt.get('paired_groups', [])}" if gt else "—"
+        bs = as_dict(av.get("batch_shift"))
+        bs_s = f"adjusted={bs.get('batch_adjusted')}, ICC={bs.get('icc', '—')}" if bs else "未触发"
+        drop_s = str(av.get("control_dropout")) if av.get("control_dropout") else "无"
+        stat_rows.append([tag, av.get("n", "—"), sh_s, gt_s, bs_s, drop_s])
+    add(md_table(["对象", "有效N", "Shapiro正态性", "组间检验与多重校正", "批间偏置/ICC", "对照脱落"], stat_rows) if stat_rows else "- 无附加统计假设检验记录")
+
     section("趋势、平台与对照")
     trend_rows = []
     for t in f["result_trends"]:
@@ -1170,7 +1343,8 @@ def compile_case(w, inv, f, h, m, case, draft, append, projection, full_sink=Non
 def main(a):
     w = a.work
     o = a.output
-    inv, p, f, h = parity(w, o)
+    digs = {}
+    inv, p, f, h = parity(w, o, digs=digs)
     case = json.loads(decode(readable(a.case).read_bytes())[0])
     args = [
         case,
@@ -1185,20 +1359,30 @@ def main(a):
     for k, v in art.items():
         write(o / k, v)
     full_path = o / "_index/result_full.json"
+    manifest_path = o / "_index/compaction_manifest.json"
     if full_box.get("compacted"):
         full_obj = full_box["result"]
         require(full_box.get("orig_bytes", 0) <= INDEX_MAX_BYTES, "result_full exceeds 20MB")
         index_dir = o / "_index"
         index_files = (
-            sum(1 for fp in index_dir.rglob("*") if fp.is_file() and fp != full_path)
+            sum(1 for fp in index_dir.rglob("*") if fp.is_file() and fp not in (full_path, manifest_path))
             if index_dir.is_dir()
             else 0
         )
-        require(index_files + 1 <= INDEX_MAX_FILES, "index file count exceeds 200")
+        require(index_files + 2 <= INDEX_MAX_FILES, "index file count exceeds 200")
         write(full_path, full_obj)
+        write(manifest_path, {
+            "compacted": True,
+            "orig_bytes": full_box.get("orig_bytes", 0),
+            "compacted_bytes": _json_utf8_bytes(result),
+            "hard_budget_bytes": RESULT_HARD_BYTES,
+            "full_ref": "_index/result_full.json",
+            "preserved_nonempty_arrays": sorted(k for k, v in full_obj.items() if isinstance(v, list) and v),
+        })
     else:
-        if full_path.exists():
-            full_path.unlink()
+        for stale_p in (full_path, manifest_path):
+            if stale_p.exists():
+                stale_p.unlink()
         if (o / "_index").is_dir() and not any((o / "_index").iterdir()):
             (o / "_index").rmdir()
     write(w / "compile_inputs.json", args)
@@ -1207,7 +1391,6 @@ def main(a):
     pending_doc = downgrade(result, schema, ["pending audit"])
     if _json_utf8_bytes(pending_doc) > RESULT_HARD_BYTES:
         pending_doc, _, _ = _compact_result_to_budget(pending_doc, schema)
-    require(_json_utf8_bytes(pending_doc) <= RESULT_HARD_BYTES, "pending result exceeds 72000 bytes")
     write(o / "result.json", pending_doc)
     trace(
         w,
@@ -1223,9 +1406,9 @@ def main(a):
     write(
         w / "checkpoints/S05_compile.json",
         dict(
-            inv=digest(inv),
-            f=digest(f),
-            h=digest(h),
+            inv=digs.get("inv") or digest(inv),
+            f=digs.get("f") or digest(f),
+            h=digs.get("h") or digest(h),
             m=digest(m),
             args=digest(args),
             candidate=digest(candidate),

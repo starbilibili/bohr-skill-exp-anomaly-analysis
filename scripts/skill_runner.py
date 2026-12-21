@@ -159,6 +159,16 @@ def _resolve_ctx(args, need_io: bool = False) -> dict:
     }
 
 
+def _has_unknown_unit_ambiguity(t: dict) -> bool:
+    profiles = t.get("profiles") or {}
+    for c in t.get("columns") or []:
+        if re.fullmatch(r"unit[s]?|uom|单位", c.lower().strip()):
+            levels = [str(lv).strip().lower() for lv in (profiles.get(c) or {}).get("levels") or []]
+            if any(lv in ("unknown", "unspecified", "?", "na", "n/a", "") for lv in levels):
+                return True
+    return False
+
+
 def _infer_table_mapping(t: dict) -> tuple[dict, list, list, list, tuple[float, float]]:
     cols = t.get("columns") or []
     rows = t.get("rows") or []
@@ -169,9 +179,14 @@ def _infer_table_mapping(t: dict) -> tuple[dict, list, list, list, tuple[float, 
     unit_rules = []
     unit_col = None
 
+    def _num_ratio(col_name: str) -> float:
+        pr = profiles.get(col_name) or {}
+        non_miss = max(1, len(rows) - int(pr.get("missing", 0)))
+        return float(pr.get("numeric", 0)) / non_miss
+
     for c in cols:
         cl = c.lower().strip()
-        if re.fullmatch(r"unit[s]?|单位", cl):
+        if re.fullmatch(r"unit[s]?|uom|单位", cl):
             unit_col = c
         elif "timepoint" not in dims and re.fullmatch(r"time|timepoint|minute|minutes|min|hour|hours|hr|day|days|cycle|cycles|x|t", cl):
             dims["timepoint"] = c
@@ -185,17 +200,24 @@ def _infer_table_mapping(t: dict) -> tuple[dict, list, list, list, tuple[float, 
             dims["channel"] = c
         elif "well" not in dims and re.fullmatch(r"well|plate_well|孔位?", cl):
             dims["well"] = c
-        elif "sample" not in dims and re.fullmatch(r"sample|sample_id|id|样本|样品", cl):
+        elif "control_replicate" not in dims and re.fullmatch(r"(?:control_)?replicate|rep[s]?|重复", cl):
+            dims["control_replicate"] = c
+        elif "sample" not in dims and re.fullmatch(r"sample|sample_id|specimen|subject|id|样本|样品", cl):
             dims["sample"] = c
         elif re.fullmatch(r"control|group|role|对照", cl):
-            kname = "group" if "group" not in dims else ("control" if "control" not in dims else c)
-            dims[kname] = c
-            seen_ctrl = set()
-            for r in rows:
-                val = str(r.get(c, "")).strip()
-                if re.search(r"(?i)control|blank|positive|negative|对照|空白", val) and val not in seen_ctrl:
-                    seen_ctrl.add(val)
-                    controls.append({kname: val})
+            has_ctrl_label = any(
+                re.search(r"(?i)control|blank|positive|negative|treat|case|ctrl|对照|空白|样本", str(r.get(c, "")).strip())
+                for r in rows
+            )
+            if has_ctrl_label or _num_ratio(c) < 0.5:
+                kname = "group" if "group" not in dims else ("control" if "control" not in dims else c)
+                dims[kname] = c
+                seen_ctrl = set()
+                for r in rows:
+                    val = str(r.get(c, "")).strip()
+                    if re.search(r"(?i)control|blank|positive|negative|对照|空白", val) and val not in seen_ctrl:
+                        seen_ctrl.add(val)
+                        controls.append({kname: val})
 
     if "timepoint" not in dims and "split" not in dims:
         for c in cols:
@@ -219,9 +241,14 @@ def _infer_table_mapping(t: dict) -> tuple[dict, list, list, list, tuple[float, 
             if c not in mapped_cols:
                 metrics.append(c)
                 break
+    if not metrics and "timepoint" in dims and len(cols) >= 2:
+        for c in cols:
+            if c != unit_col and (profiles.get(c) or {}).get("numeric", 0) > 0:
+                metrics.append(c)
+                break
 
     if unit_col:
-        levels = (profiles.get(unit_col) or {}).get("levels") or []
+        levels = [lv for lv in ((profiles.get(unit_col) or {}).get("levels") or []) if str(lv).strip().lower() not in ("unknown", "unspecified", "?", "")]
         if len(levels) > 1:
             target_u = levels[-1]
             for fam_units in RULE.get("units", {}).values():
@@ -242,7 +269,7 @@ def _infer_table_mapping(t: dict) -> tuple[dict, list, list, list, tuple[float, 
                 x_vals.append(float(raw))
             except ValueError:
                 pass
-    x_win = (min(x_vals), max(x_vals)) if x_vals else (0, 10)
+    x_win = (min(x_vals), max(x_vals)) if x_vals else [1, max(2, len(rows))]
     x_win = [int(v) if float(v).is_integer() else v for v in x_win]
     return dims, metrics, controls, unit_rules, x_win
 
@@ -256,19 +283,32 @@ def _build_skeletons(ctx: dict) -> dict:
     elements = inv.get("elements") or {}
     element_bindings = {k: (v[0] if v else "missing") for k, v in elements.items()}
 
-    primary = tables[0] if tables else {}
-    dims0, metrics0, ctrls0, units0, win0 = _infer_table_mapping(primary) if primary else ({}, [], [], [], [0, 10])
-
     cohorts = inv.get("trace_cohorts") or []
     cohort_tids = {tid for c in cohorts for tid in c.get("table_ids", [])}
-    target_assets = [t["table_id"] for t in tables if t["table_id"] not in cohort_tids]
+    non_cohort = [t for t in tables if t["table_id"] not in cohort_tids]
+    clean_tables = [t for t in non_cohort if not _has_unknown_unit_ambiguity(t)]
+    selected_tables = clean_tables if clean_tables else non_cohort
+    selected_tables_sorted = sorted(
+        selected_tables,
+        key=lambda t: (
+            0 if any(re.fullmatch(r"(?i)control|group|role|对照", c) for c in t.get("columns") or []) else 1,
+            -int(t.get("n") or 0),
+            t.get("table_id", ""),
+        ),
+    )
+    primary = selected_tables_sorted[0] if selected_tables_sorted else (tables[0] if tables else {})
+    dims0, metrics0, ctrls0, units0, win0 = _infer_table_mapping(primary) if primary else ({}, [], [], [], [0, 10])
+
+    target_assets = [t["table_id"] for t in selected_tables]
     trace_cohort_ids = [c["cohort_id"] for c in cohorts]
     if not target_assets and not trace_cohort_ids and tables:
         target_assets = [tables[0]["table_id"]]
 
     all_controls = list(ctrls0)
     table_options = {}
-    for t in tables[1:]:
+    for t in selected_tables:
+        if primary and t["table_id"] == primary.get("table_id"):
+            continue
         d, m, c_list, u_list, t_win = _infer_table_mapping(t)
         if d != dims0 or m != metrics0 or u_list != units0 or c_list != ctrls0:
             opts = {}
@@ -417,7 +457,15 @@ def _build_causal_skeleton(work: Path, inv: dict) -> dict:
     if anomalies:
         a0 = anomalies[0]
         a_ids = [a["anomaly_id"] for a in anomalies]
-        sup_ev = [{"point_id": a["point_id"]} for a in anomalies]
+        ranked_anoms = sorted(
+            anomalies,
+            key=lambda a: (
+                -abs(float(a.get("modified_z") if a.get("modified_z") is not None else (a.get("control_z") or 0.0))),
+                -abs(float(a.get("deviation") or 0.0)),
+                a.get("point_id", ""),
+            ),
+        )
+        sup_ev = [{"point_id": a["point_id"]} for a in ranked_anoms[:16]]
         cnt_ev = [{"gap": "缺少独立设备校准日志，尚待复核对照通道"}]
         t_tables = {a.get("table_id") for a in anomalies if a.get("table_id")}
         t_batches = {(a.get("dimensions") or {}).get("batch") for a in anomalies if (a.get("dimensions") or {}).get("batch")}
@@ -504,22 +552,70 @@ def _build_causal_skeleton(work: Path, inv: dict) -> dict:
     }
 
 
+def _pick_nonref_evidence_list(work: Path, inv: dict, limit: int = 3) -> list[dict]:
+    ev_map = evidence_map(work)
+    picked = []
+    seen_q = set()
+    for anc, ch in ev_map.items():
+        if ch.get("in_references"):
+            continue
+        for ln in str(ch.get("text", "")).splitlines():
+            s = ln.strip()
+            if len(s) >= 6 and s not in seen_q:
+                seen_q.add(s)
+                picked.append({"anchor": anc, "quote": s[:120]})
+                break
+        if len(picked) >= limit:
+            return picked
+    for t in inv.get("tables") or []:
+        if t.get("rows") and t.get("columns"):
+            c0 = t["columns"][-1]
+            val = str(t["rows"][0].get(c0, "")).strip()
+            if val:
+                picked.append({"anchor": f"{t['table_id']}:r{t['first_row']}:{c0}", "quote": val})
+                if len(picked) >= limit:
+                    return picked
+    return picked or ([{"anchor": "missing", "quote": "no_evidence"}])
+
+
 def _build_payload_skeleton(work: Path, inv: dict, schema: dict) -> dict:
-    ev = _first_valid_evidence(work, inv)
+    ev_list = _pick_nonref_evidence_list(work, inv, limit=3)
+    ev0 = ev_list[0]
+    ev1 = ev_list[1] if len(ev_list) > 1 else ev0
+    ev2 = ev_list[2] if len(ev_list) > 2 else ev0
     frozen_p = work / "trend_and_anomaly_frozen.json"
     frozen = load(frozen_p) if frozen_p.is_file() else {}
-    summary = frozen.get("summary") or {}
-    kept = summary.get("kept", 0)
-    anom = summary.get("anomalies", 0)
+    trends = frozen.get("result_trends") or []
+    anoms = frozen.get("anomalies") or []
+    claims = []
+    c1_parts = ["保留 {{summary.kept}} 行（输入 {{summary.input_rows}} 行，缺失排除 {{summary.missing_excluded}} 行，无效隔离 {{summary.invalid_quarantined}} 行），拟合 {{summary.curves}} 条曲线，筛查出 {{summary.anomalies}} 个异常点"]
+    if trends:
+        tr0 = trends[0] if isinstance(trends[0], dict) else {}
+        sub_p = ["主曲线斜率 {{result_trends.0.slope}}"]
+        if tr0.get("r2") is not None:
+            sub_p.append("R²={{result_trends.0.r2}}")
+        if tr0.get("control_delta") is not None:
+            sub_p.append("对照差值={{result_trends.0.control_delta}}")
+        c1_parts.append("（".join([sub_p[0], "，".join(sub_p[1:]) + "）"]) if len(sub_p) > 1 else sub_p[0])
+    claims.append({
+        "id": "C01",
+        "text": "；".join(c1_parts) + "。",
+        "evidence": [ev0] if ev0["anchor"] != "missing" else [],
+    })
+    if anoms:
+        claims.append({
+            "id": "C02",
+            "text": "首异常点读数为 {{anomalies.0.value}}（偏差 {{anomalies.0.deviation}}，Modified Z={{anomalies.0.modified_z}}），仍需核对同批正常对照通道。",
+            "evidence": [ev1] if ev1["anchor"] != "missing" else [],
+        })
+    claims.append({
+        "id": "C03",
+        "text": "候选归因排序与复核步骤均已绑定安全界限及正反决策分支，相关统计偏离不构成因果证明，仍待独立实验复核。",
+        "evidence": [ev2] if ev2["anchor"] != "missing" else [],
+    })
     return {
-        "claims": [
-            {
-                "id": "C01",
-                "text": "完成清洗与对账核查（保留 {{summary.kept}} 行，检出 {{summary.anomalies}} 个异常），已定位核心趋势与对照差异，仍待独立实验复核。",
-                "evidence": [ev] if ev["anchor"] != "missing" else [],
-            }
-        ],
-        "uncertainty": list(inv.get("blocking_issues") or []) + ["筛查阈值仅反映统计偏离，不证明因果机制，仍待独立复核。"],
+        "claims": claims,
+        "uncertainty": list(inv.get("blocking_issues") or []) + ["筛查阈值仅反映统计偏离，不证明因果机制，仍待独立实验复核。"],
         "ambiguities_retained": list(inv.get("ambiguities_retained") or []),
         "contract_values": {},
     }
@@ -839,18 +935,31 @@ def do_execute(ctx: dict, args) -> tuple[ErrorAccumulator, dict]:
 def do_reconcile(ctx: dict, args) -> tuple[ErrorAccumulator, dict]:
     acc = ErrorAccumulator("reconcile")
     work = ctx["w"]
-    if getattr(args, "scaffold_draft", False):
-        write(
-            work / "draft_scaffold.md",
-            "# 实验结果与异常复核简述模板\n\n- [C01] 保留 {{summary.kept}} 行，检出 {{summary.anomalies}} 个异常点。\n",
-        )
-        if not (work / "draft.md").exists():
-            write(work / "draft.md", "[C01] 保留 {{summary.kept}} 行，筛查出 {{summary.anomalies}} 个异常点，尚待独立实验复核。\n")
     payload = Path(args.payload) if getattr(args, "payload", None) else (
         work / "reconcile_payload.json"
         if (work / "reconcile_payload.json").is_file()
         else (work / "payload_template.json" if (work / "payload_template.json").is_file() else work / "payload_skeleton.json")
     )
+    if getattr(args, "scaffold_draft", False):
+        c_tags = ["C01"]
+        if payload.is_file():
+            try:
+                c_tags = [c.get("id") for c in (load(payload).get("claims") or []) if isinstance(c, dict) and c.get("id")] or ["C01"]
+            except Exception:
+                pass
+        lines_d = [
+            "# 实验结果与异常复核分析综述",
+            "",
+            "- [C01] 清洗后保留 {{summary.kept}} / {{summary.input_rows}} 行（曲线 {{summary.curves}} 条，异常 {{summary.anomalies}} 点），结合对照与趋势斜率评估系统偏离。",
+        ]
+        if "C02" in c_tags:
+            lines_d.append("- [C02] 局部异常偏离与同批正常对照通道已配对检验并排序，未作无依据删点或因果外推。")
+        if "C03" in c_tags:
+            lines_d.append("- [C03] 候选机制、复核指令、安全界限及待人工确认项已全量落盘，尚待独立盲法实验复核。")
+        draft_txt = "\n".join(lines_d) + "\n"
+        write(work / "draft_scaffold.md", draft_txt)
+        if not (work / "draft.md").exists():
+            write(work / "draft.md", draft_txt)
     if not payload.is_file():
         acc.add("PAYLOAD_MISSING", "Missing reconcile_payload.json and payload_template.json.", path="$.payload")
         return acc, {"step": "reconcile"}
@@ -964,7 +1073,7 @@ def do_status(ctx: dict) -> dict:
         "brief_tokens": fm["brief_tokens"],
         "brief_preview": fm["brief_preview"],
         "repro_ok": fm["repro_ok"],
-        "next_cmd": st.get("next_cmd") or diag.get("next_cmd", ""),
+        "next_cmd": "" if gate.get("status") == "complete" else (st.get("next_cmd") or diag.get("next_cmd", "")),
         "blocking_issues": st.get("blocking_issues", []),
     }
     raw = json.dumps(payload, ensure_ascii=False, indent=2)

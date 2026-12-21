@@ -1101,15 +1101,24 @@ PRIVATE_RAW_KEYS = frozenset(
 )
 
 
+_SAFE_KEY_CACHE = {}
+
+
 def strip_private_raw_fields(obj):
-    if isinstance(obj, dict):
-        return {
-            k: strip_private_raw_fields(v)
-            for k, v in obj.items()
-            if k.casefold().replace("-", "_") not in PRIVATE_RAW_KEYS
-        }
-    if isinstance(obj, list):
-        return [strip_private_raw_fields(x) for x in obj]
+    t = type(obj)
+    if t is dict:
+        out = {}
+        for k, v in obj.items():
+            ok = _SAFE_KEY_CACHE.get(k)
+            if ok is None:
+                ok = k.casefold().replace("-", "_") not in PRIVATE_RAW_KEYS
+                _SAFE_KEY_CACHE[k] = ok
+            if ok:
+                vt = type(v)
+                out[k] = strip_private_raw_fields(v) if (vt is dict or vt is list) else v
+        return out
+    if t is list:
+        return [strip_private_raw_fields(x) if (type(x) is dict or type(x) is list) else x for x in obj]
     return obj
 
 
@@ -1153,8 +1162,25 @@ def csv_text(rows, keys=None):
     s = io.StringIO()
     writer = csv.DictWriter(s, fieldnames=keys or sorted({k for r in rows for k in r}))
     writer.writeheader()
+    dcache = {}
     for r in rows:
-        writer.writerow({k: dump(v) if isinstance(v, (dict, list)) else v for k, v in r.items()})
+        out_r = {}
+        for k, v in r.items():
+            if isinstance(v, (dict, list)):
+                if not v:
+                    out_r[k] = "{}" if isinstance(v, dict) else "[]"
+                else:
+                    vid = id(v)
+                    cached = dcache.get(vid)
+                    if cached is None:
+                        sv = dump(v)
+                        dcache[vid] = (sv, v)
+                        out_r[k] = sv
+                    else:
+                        out_r[k] = cached[0]
+            else:
+                out_r[k] = v
+        writer.writerow(out_r)
     return s.getvalue()
 
 

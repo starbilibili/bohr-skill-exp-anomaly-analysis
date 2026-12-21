@@ -1,6 +1,10 @@
-import copy
-from trend_and_anomaly_engine import *
-from exp_result_inventory import extract_entities, files, norm_entity, parse
+import copy, sys
+if __name__ == "__main__" and "--rollback-verify" in sys.argv:
+    from common import *
+    from exp_result_inventory import files, parse
+else:
+    from trend_and_anomaly_engine import *
+    from exp_result_inventory import extract_entities, files, norm_entity, parse
 
 FROZEN = "trend_and_anomaly_frozen.json"
 CAUSE = "causal_and_followup_frozen.json"
@@ -143,6 +147,7 @@ def verify(w, inv, f, plan, review=None):
         if b["control"] and b["status"] == "normal_baseline_fluctuation":
             z = b["dimensions"]
             normal_controls[(b["table_id"], b["metric"], z.get("batch"), b["x"])].append(b)
+    points_by_id = {x["point_id"]: x for x in f["baseline_noise_assessment"] + f["anomalies"]}
     chunk_anchors = defaultdict(list)
     for b in lines(chunks_path(w)):
         if not b["in_references"] and ":" in b["anchor"]:
@@ -213,14 +218,7 @@ def verify(w, inv, f, plan, review=None):
             elif "point_id" in ev:
                 if not acc.check(set(ev) == {"point_id"}, "POINT_TRANSCRIPTION", "do not transcribe point values", path=epath):
                     continue
-                point = next(
-                    (
-                        x
-                        for x in f["baseline_noise_assessment"] + f["anomalies"]
-                        if x["point_id"] == ev["point_id"]
-                    ),
-                    None,
-                )
+                point = points_by_id.get(ev["point_id"])
                 if acc.check(bool(point) and (ev not in sup or point.get("anomaly_id") in target), "UNSUPPORTED_POINT", "unsupported point", path=epath):
                     ev.update(
                         value=point["value"],
@@ -484,19 +482,30 @@ def render(f, kind):
                     ],
                 )
             )
-    root = ET.Element(
-        "svg",
-        xmlns="http://www.w3.org/2000/svg",
-        width="800",
-        height=str(240 * max(1, len(panels))),
-        **{"data-chart-id": kind},
-    )
+    esc_attr = lambda v: html.escape(str(v), quote=True)
+    esc_txt = lambda v: html.escape(str(v), quote=False)
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="800" height="{240 * max(1, len(panels))}" data-chart-id="{esc_attr(kind)}">'
+    ]
+    dim_dump_cache = {}
+
+    def _dump_dim(d):
+        if not d:
+            return "{}"
+        did = id(d)
+        cached = dim_dump_cache.get(did)
+        if cached is None:
+            sv = dump(d)
+            dim_dump_cache[did] = (sv, d)
+            return sv
+        return cached[0]
 
     def add(el, **kw):
-        return ET.SubElement(root, el, {k.replace("_", "-"): str(v) for k, v in kw.items()})
+        attrs = " ".join(f'{k.replace("_", "-")}="{esc_attr(v)}"' for k, v in kw.items())
+        parts.append(f"<{el} {attrs} />")
 
     def label(x, y, s):
-        add("text", x=x, y=y, font_size=13, fill="#182936").text = s
+        parts.append(f'<text x="{esc_attr(x)}" y="{esc_attr(y)}" font-size="13" fill="#182936">{esc_txt(s)}</text>')
 
     if not panels:
         label(45, 90, "No usable observations • empty_after_filter")
@@ -570,32 +579,22 @@ def render(f, kind):
         for x, y, r in pts:
             d = r.get("dimensions", r.get("series"))
             bad = r.get("status") == "true_anomaly"
-            el = add(
-                "circle",
-                cx=X(x),
-                cy=Y(y),
-                r=5 if bad else 2.7,
-                stroke=dark,
-                fill=(
-                    "white"
-                    if not trend_plot and r["modified_z"] == None
-                    else accent if bad else dark
-                ),
-                data_value=y,
-                data_x=x,
-                data_zero=zero,
-                data_low=lo,
-                data_scale=sy,
-                data_series=r.get("point_id", t["table_id"]),
-                data_threshold=cutoff,
-                data_batch=d.get("batch", ""),
-                data_channel=d.get("channel", ""),
-                data_well=d.get("well", ""),
-                data_unit=t["unit"] if trend_plot else "Z",
-                data_n=r["n"],
+            fill_col = (
+                "white"
+                if not trend_plot and r["modified_z"] == None
+                else accent if bad else dark
             )
-            ET.SubElement(el, "title").text = dump(d) + " " + str(r.get("status", ""))
-    return ET.tostring(root, encoding="unicode")
+            title_txt = _dump_dim(d) + " " + str(r.get("status", ""))
+            parts.append(
+                f'<circle cx="{X(x)}" cy="{Y(y)}" r="{5 if bad else 2.7}" stroke="{esc_attr(dark)}" fill="{fill_col}" '
+                f'data-value="{y}" data-x="{x}" data-zero="{zero}" data-low="{lo}" data-scale="{sy}" '
+                f'data-series="{esc_attr(r.get("point_id", t["table_id"]))}" data-threshold="{cutoff}" '
+                f'data-batch="{esc_attr(d.get("batch", ""))}" data-channel="{esc_attr(d.get("channel", ""))}" '
+                f'data-well="{esc_attr(d.get("well", ""))}" data-unit="{esc_attr(t["unit"] if trend_plot else "Z")}" '
+                f'data-n="{r["n"]}"><title>{esc_txt(title_txt)}</title></circle>'
+            )
+    parts.append("</svg>")
+    return "".join(parts)
 
 
 def charts(w, o, f, generate=False):
@@ -634,11 +633,11 @@ def charts(w, o, f, generate=False):
             if generate:
                 write(p, expected)
             require(readable(p).read_text() == expected, "chart mismatch")
-        for el in ET.parse(p).iterfind(".//{*}circle"):
-            z, cy, s, low, y = [
-                float(el.get(k))
-                for k in ("data-zero", "cy", "data-scale", "data-low", "data-value")
-            ]
+        for m_c in re.finditer(
+            r'<circle\b[^>]*?\bcy="([^"]+)"[^>]*?\bdata-value="([^"]+)"[^>]*?\bdata-zero="([^"]+)"[^>]*?\bdata-low="([^"]+)"[^>]*?\bdata-scale="([^"]+)"',
+            expected,
+        ):
+            cy, y, z, low, s = map(float, m_c.groups())
             err = max(err, abs(low + (z - cy) / s - y))
             count += 1
     require(err <= 1e-9, "SVG inverse")
@@ -717,7 +716,11 @@ def rollback(w, inv, inv_digest=None):
     fast = False
     if s00_path.exists():
         try:
-            fast = (inv_digest or digest(inv)) == load(s00_path).get("sha256")
+            s00 = load(s00_path)
+            if inv_digest is None and s00.get("inv_file_sha256") and sha(w / "exp_inventory.json") == s00["inv_file_sha256"]:
+                fast = True
+            else:
+                fast = (inv_digest or digest(inv)) == s00.get("sha256")
         except (ValueError, OSError):
             fast = False
     with tempfile.TemporaryDirectory() as tmp:
